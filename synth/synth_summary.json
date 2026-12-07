@@ -1,28 +1,26 @@
 {
-  "target_die": "Tiny Tapeout 8x4 IHP SG13CMOS5L (1,208,170 um^2 core)",
-  "buffering": "ABC &nf + fanout-8 buffer (-N 8) + topo + stime",
   "corners": [
     {
       "corner": "slow_1p08V_125C",
       "liberty": "sg13cmos5l_stdcell_slow_1p08V_125C.lib",
-      "stdcell_area_um2": 466575.72,
+      "stdcell_area_um2": 478546.75,
       "seq_area_um2": 198943.52,
-      "tt_8x4_preroute_util_pct": 38.62,
+      "tt_8x4_preroute_util_pct": 39.06,
       "flip_flops": 4061,
-      "total_cells": 25145,
-      "abc_comb_delay_ps": 7215.56,
-      "est_preroute_fmax_mhz": 138.59
+      "total_cells": 27390,
+      "abc_comb_delay_ps": 6065.01,
+      "est_preroute_fmax_mhz": 164.88
     },
     {
       "corner": "typ_1p20V_25C",
       "liberty": "sg13cmos5l_stdcell_typ_1p20V_25C.lib",
-      "stdcell_area_um2": 466546.69,
+      "stdcell_area_um2": 478524.98,
       "seq_area_um2": 198943.52,
-      "tt_8x4_preroute_util_pct": 38.62,
+      "tt_8x4_preroute_util_pct": 39.06,
       "flip_flops": 4061,
-      "total_cells": 25145,
-      "abc_comb_delay_ps": 4607.92,
-      "est_preroute_fmax_mhz": 217.02
+      "total_cells": 27389,
+      "abc_comb_delay_ps": 3836.94,
+      "est_preroute_fmax_mhz": 260.62
     }
   ]
 }

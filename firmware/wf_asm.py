@@ -405,8 +405,15 @@ class LaneProgram:
             imm = (1 << 10) | ((mask & 0xF) << 4) | (val & 0xF)
         return self._add("RAW", 10, imm, side=side, delay=delay)
 
-    def crc_op(self, sub: int, invert: bool = False, side: Optional[int] = None, delay: int = 0) -> "LaneProgram":
-        return self._add("RAW", 11, (int(invert) << 3) | (sub & 7), side=side, delay=delay)
+    def crc_op(
+        self,
+        sub: int,
+        invert: bool = False,
+        tail7: bool = False,
+        side: Optional[int] = None,
+        delay: int = 0,
+    ) -> "LaneProgram":
+        return self._add("RAW", 11, (int(tail7) << 4) | (int(invert) << 3) | (sub & 7), side=side, delay=delay)
 
     def cfg_dyn(self, field_id: int, val: int, side: Optional[int] = None, delay: int = 0) -> "LaneProgram":
         return self._add("RAW", 12, ((field_id & 7) << 8) | (val & 0xFF), side=side, delay=delay)

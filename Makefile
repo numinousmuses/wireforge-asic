@@ -1,7 +1,7 @@
 # WireForge ASIC — Master Build, Verification, Benchmark & Synthesis Makefile
 PYTHON ?= python3
 
-.PHONY: all stats verify demos bench formal synth clean
+.PHONY: all stats verify cocotb demos bench formal synth clean
 
 all: stats verify demos bench formal synth
 
@@ -10,6 +10,9 @@ stats:
 
 verify:
 	$(PYTHON) test/run_verification.py
+
+cocotb:
+	$(MAKE) -C test clean && $(MAKE) -C test
 
 demos:
 	$(PYTHON) demos/run_demos.py

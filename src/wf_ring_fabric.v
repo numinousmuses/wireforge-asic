@@ -131,10 +131,20 @@ module wf_ring_fabric (
     wire host_on_b = split_mode && host_lane_sel;
     wire host_enabled = (ring_mode == 2'b00) || (ring_mode == 2'b01);
 
+    wire a_non_bridge = (ring_mode == 2'b00) || split_mode;
+    wire a_tx_only    = a_non_bridge && (lane0_slot_mode == 2'b01);
+    wire a_rx_only    = a_non_bridge && (lane0_slot_mode == 2'b10);
+    wire b_tx_only    = split_mode   && (lane1_slot_mode == 2'b01);
+    wire b_rx_only    = split_mode   && (lane1_slot_mode == 2'b10);
+
+    wire host_target_rxonly = host_on_b ? b_rx_only : a_rx_only;
+    wire cfg_on_b           = split_mode && cfg_push_lane;
+    wire cfg_target_rxonly  = cfg_on_b ? b_rx_only : a_rx_only;
+
     wire target_full = host_on_b ? b_full : a_full;
-    // Host can always accept a nibble unless target ring is full OR skid buffer is already occupied
+    // Host can always accept a nibble unless target ring is full, RX-only, OR skid buffer is already occupied
     // on the second nibble (guarantees zero bubbles for consecutive bytes).
-    assign host_tx_ready = host_enabled && !target_full && !(host_tx_half && skid_valid);
+    assign host_tx_ready = host_enabled && !host_target_rxonly && !target_full && !(host_tx_half && skid_valid);
 
     wire host_tx_fire   = host_tx_valid && host_tx_ready;
     wire host_tx_commit = host_tx_fire && host_tx_half;
@@ -170,7 +180,8 @@ module wf_ring_fabric (
                               ({host_rx_addr[6], host_rx_addr[0]} == 2'd2) ? bank2[host_rx_addr[5:1]] :
                                                                              bank3[host_rx_addr[5:1]];
     wire [7:0] host_rx_word = (skid_valid && (skid_addr == host_rx_addr)) ? skid_data : host_rx_raw;
-    assign host_rx_nibble = host_rx_half ? host_rx_word[3:0] : host_rx_word[7:4];
+    // Gate output nibble by host_rx_valid so uninitialized RAM slots never leak X onto uo_out[3:0] (GL-sim safe!)
+    assign host_rx_nibble = host_rx_valid ? (host_rx_half ? host_rx_word[3:0] : host_rx_word[7:4]) : 4'd0;
 
     // -------------------------------------------------------------------------
     // PEC0 & PEC1 TX/RX Routing Across All 4 Ring Modes
@@ -224,8 +235,8 @@ module wf_ring_fabric (
     wire [6:0] w_pec1_addr = pec1_is_rxonly ? b_alloc_phys : b_complete_phys;
     wire [7:0] w_pec1_data = pec1_rx_data;
 
-    wire       w_host_en   = (host_tx_commit) || (cfg_push_en && (cfg_push_lane ? !b_full : !a_full));
-    wire       w_host_on_b = cfg_push_en ? cfg_push_lane : host_on_b;
+    wire       w_host_en   = (host_tx_commit) || (cfg_push_en && host_enabled && !cfg_target_rxonly && !skid_valid && (cfg_on_b ? !b_full : !a_full));
+    wire       w_host_on_b = cfg_push_en ? cfg_on_b : host_on_b;
     wire [6:0] w_host_addr = w_host_on_b ? b_alloc_phys : a_alloc_phys;
     wire [7:0] w_host_data = cfg_push_en ? cfg_push_byte : host_tx_byte;
 
@@ -318,27 +329,27 @@ module wf_ring_fabric (
             end
 
             // -----------------------------------------------------------------
-            // Pointer Updates (Ring A)
+            // Pointer Updates (Ring A) — keep all 4 pointers consistent in EVERY mode!
             // -----------------------------------------------------------------
             // a_alloc: host TX push (modes 00/01 on A) OR PEC0 RX push (RX_ONLY / Bridge)
             if ((w_host_en && !w_host_on_b) || (w_pec0_en && pec0_is_rxonly))
                 a_alloc <= adv_a(a_alloc, unified_128);
 
-            // a_issue: PEC0 TX pop (modes 00/01) OR PEC1 TX pop (bridge 10/11)
-            if (((ring_mode == 2'b00 || split_mode) && pec0_tx_pop && a_tx_avail) ||
-                ((bridge_0to1 || bridge_bi) && pec1_tx_pop && a_tx_avail))
+            // a_issue: PEC0 TX pop (modes 00/01), PEC1 TX pop (bridge), OR lockstep in RX_ONLY
+            if ((a_non_bridge && pec0_tx_pop && a_tx_avail) ||
+                ((bridge_0to1 || bridge_bi) && pec1_tx_pop && a_tx_avail) ||
+                (a_rx_only && w_pec0_en))
                 a_issue <= adv_a(a_issue, unified_128);
 
-            // a_complete: PEC0 RX push (all modes where PEC0 writes A)
-            if (w_pec0_en)
+            // a_complete: PEC0 RX push (non-bridge), TX_ONLY lockstep, or Bridge lockstep with PEC1 pop
+            if ((a_non_bridge && w_pec0_en) ||
+                (a_tx_only && pec0_tx_pop && a_tx_avail) ||
+                ((bridge_0to1 || bridge_bi) && pec1_tx_pop && a_tx_avail))
                 a_complete <= adv_a(a_complete, unified_128);
 
-            // a_reclaim:
-            //   - Host RX pop on A (modes 00/01)
-            //   - TX_ONLY immediate reclaim on PEC0 TX pop (modes 00/01)
-            //   - Bridge immediate reclaim on PEC1 TX pop (modes 10/11)
+            // a_reclaim: Host RX pop, TX_ONLY lockstep on PEC0 pop, or Bridge reclaim on PEC1 pop
             if ((host_rx_pop && !host_on_b) ||
-                ((ring_mode == 2'b00 || split_mode) && (lane0_slot_mode == 2'b01) && pec0_tx_pop && a_tx_avail) ||
+                (a_tx_only && pec0_tx_pop && a_tx_avail) ||
                 ((bridge_0to1 || bridge_bi) && pec1_tx_pop && a_tx_avail))
                 a_reclaim <= adv_a(a_reclaim, unified_128);
 
@@ -349,50 +360,92 @@ module wf_ring_fabric (
                 b_alloc <= adv_b(b_alloc);
 
             if ((split_mode && pec1_tx_pop && b_tx_avail) ||
-                (bridge_bi && pec0_tx_pop && b_tx_avail))
+                (bridge_bi && pec0_tx_pop && b_tx_avail) ||
+                (b_rx_only && w_pec1_en))
                 b_issue <= adv_b(b_issue);
 
-            if (w_pec1_en)
+            if ((split_mode && w_pec1_en) ||
+                (b_tx_only && pec1_tx_pop && b_tx_avail) ||
+                (bridge_bi && pec0_tx_pop && b_tx_avail))
                 b_complete <= adv_b(b_complete);
 
             if ((host_rx_pop && host_on_b) ||
-                (split_mode && (lane1_slot_mode == 2'b01) && pec1_tx_pop && b_tx_avail) ||
+                (b_tx_only && pec1_tx_pop && b_tx_avail) ||
                 (bridge_bi && pec0_tx_pop && b_tx_avail))
                 b_reclaim <= adv_b(b_reclaim);
         end
     end
 
 `ifdef FORMAL
-    // Formal properties for unbounded induction on Ring A ownership transfer (mode 00)
+    // Formal unbounded k-induction across ALL 12 legal (ring_mode, slot_mode) configurations
+    // for BOTH Ring A (128B or 64B) and Ring B (64B), plus skid overwrite protection!
     reg f_past_valid;
     initial f_past_valid = 1'b0;
     always @(posedge clk) f_past_valid <= 1'b1;
 
-    // Environment assumptions matching top-level contract:
-    //   - Starts in reset; mode is configured while ring is reset/idle
-    //   - cfg_push_en (cfg_mode=1) and host_tx_valid (cfg_mode=0) are mutually exclusive
+    // Static configuration contract: ring_mode and slot modes are legal (0..2) and stable between flushes
     always @(*) begin
         if (!f_past_valid)
             assume(rst);
-        assume(ring_mode == 2'b00);
-        assume(lane0_slot_mode == 2'b00);
+        assume(lane0_slot_mode != 2'b11);
+        assume(lane1_slot_mode != 2'b11);
         assume(!(cfg_push_en && host_tx_valid));
+        // In non-host modes (bridges), host port is gated off
+        if (!host_enabled) assume(!cfg_push_en);
     end
 
-    // 10-bit zero-extended pointer distances prevent modular wrap aliasing during k-induction
-    // (max sum of three 8-bit diffs is 3*255 = 765 < 1024)
-    wire [9:0] d_tx_wait  = {2'b00, (a_alloc    - a_issue)};
-    wire [9:0] d_inflight = {2'b00, (a_issue    - a_complete)};
-    wire [9:0] d_rx_wait  = {2'b00, (a_complete - a_reclaim)};
-    wire [9:0] d_total    = {2'b00, (a_alloc    - a_reclaim)};
+    always @(posedge clk) begin
+        if (f_past_valid) begin
+            assume($stable(ring_mode));
+            assume($stable(lane0_slot_mode));
+            assume($stable(lane1_slot_mode));
+        end
+    end
 
-    // Combinational safety invariant checked on EVERY cycle (including induction step 0!)
+    // Ring A pointer distances (zero-extended 10-bit to prevent modular wrap aliasing in k-induction)
+    wire [9:0] a_cap      = unified_128 ? 10'd128 : 10'd64;
+    wire [9:0] d_tx_wait  = unified_128 ? {2'b00, (a_alloc    - a_issue)}    : {3'b000, (a_alloc[6:0]    - a_issue[6:0])};
+    wire [9:0] d_inflight = unified_128 ? {2'b00, (a_issue    - a_complete)} : {3'b000, (a_issue[6:0]    - a_complete[6:0])};
+    wire [9:0] d_rx_wait  = unified_128 ? {2'b00, (a_complete - a_reclaim)}  : {3'b000, (a_complete[6:0] - a_reclaim[6:0])};
+    wire [9:0] d_total    = unified_128 ? {2'b00, (a_alloc    - a_reclaim)}  : {3'b000, (a_alloc[6:0]    - a_reclaim[6:0])};
+
+    // Ring B pointer distances (always 64B)
+    wire [8:0] fb_tx_wait  = {2'b00, (b_alloc    - b_issue)};
+    wire [8:0] fb_inflight = {2'b00, (b_issue    - b_complete)};
+    wire [8:0] fb_rx_wait  = {2'b00, (b_complete - b_reclaim)};
+    wire [8:0] fb_total    = {2'b00, (b_alloc    - b_reclaim)};
+
     always @(*) begin
         if (f_past_valid || !rst) begin
-            assert(d_total <= 10'd128);
+            // Ring A invariants across ALL 12 mode combinations!
+            assert(d_total <= a_cap);
             assert((d_tx_wait + d_inflight + d_rx_wait) == d_total);
-            assert(a_full == (d_total == 10'd128));
-            assert(!(host_tx_commit && a_full));
+            assert(a_full == (d_total == a_cap));
+            if (a_tx_only) begin
+                assert(d_inflight == 10'd0);
+                assert(d_rx_wait  == 10'd0);
+            end
+            if (a_rx_only) begin
+                assert(d_tx_wait  == 10'd0);
+                assert(d_inflight == 10'd0);
+            end
+
+            // Ring B invariants across ALL 12 mode combinations!
+            assert(fb_total <= 9'd64);
+            assert((fb_tx_wait + fb_inflight + fb_rx_wait) == fb_total);
+            assert(b_full == (fb_total == 9'd64));
+            if (b_tx_only) begin
+                assert(fb_inflight == 9'd0);
+                assert(fb_rx_wait  == 9'd0);
+            end
+            if (b_rx_only) begin
+                assert(fb_tx_wait  == 9'd0);
+                assert(fb_inflight == 9'd0);
+            end
+
+            // Never push to full ring or overwrite an occupied skid slot!
+            assert(!(host_tx_commit && target_full));
+            assert(!(host_to_skid && skid_valid));
         end
     end
 `endif

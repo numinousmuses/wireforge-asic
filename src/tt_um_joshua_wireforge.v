@@ -36,7 +36,10 @@ module tt_um_joshua_wireforge (
         if (inhibit) stop_sync <= 2'b11;
         else         stop_sync <= {stop_sync[0], 1'b0};
     end
-    wire safe = !disabled && !ui_in[7] && !stop_sync[1];
+    // pin_safe includes raw ui_in[7] for 0-cycle combinational output-enable kill-switch;
+    // run_safe uses ONLY synchronized stop_sync[1] so async ui_in[7] never races clocked FF enables!
+    wire safe     = !disabled && !ui_in[7] && !stop_sync[1];
+    wire run_safe = !disabled && !stop_sync[1];
 
     // -------------------------------------------------------------------------
     // 4-bit High-Speed Nibble Command Loader (ui_in[6] = cfg_mode)
@@ -132,8 +135,8 @@ module tt_um_joshua_wireforge (
         end
     end
 
-    wire pec0_run = safe && pec0_run_reg;
-    wire pec1_run = safe && pec1_run_reg;
+    wire pec0_run = run_safe && pec0_run_reg;
+    wire pec1_run = run_safe && pec1_run_reg;
 
     // -------------------------------------------------------------------------
     // Unified 128-Byte 4-Bank Zero-Copy Ownership-Transfer Ring Fabric
@@ -152,7 +155,7 @@ module tt_um_joshua_wireforge (
     wire [7:0] ring_a_occ;
     wire [6:0] ring_b_occ;
 
-    wire stream_host_active = safe && !cfg_mode;
+    wire stream_host_active = run_safe && !cfg_mode;
 
     wf_ring_fabric u_ring (
         .clk             (clk),

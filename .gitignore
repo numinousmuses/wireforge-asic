@@ -7,3 +7,7 @@ __pycache__/
 *.vcd
 benchmarks/package/
 benchmarks/node_modules/
+test/sim_build/
+test/tb.fst
+test/results.xml
+test/gate_level_netlist.v

@@ -3,14 +3,18 @@
 
 from __future__ import annotations
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SBY = "/Users/joshuaokolo/tools/oss-cad-suite/bin/sby"
-ENV = {"PATH": "/Users/joshuaokolo/tools/oss-cad-suite/bin:/usr/bin:/bin"}
+CAD_BIN = Path(os.environ.get("OSS_CAD_BIN", "/Users/joshuaokolo/tools/oss-cad-suite/bin"))
+SBY = str(CAD_BIN / "sby") if (CAD_BIN / "sby").exists() else (shutil.which("sby") or "sby")
+ENV = dict(os.environ)
+if CAD_BIN.exists():
+    ENV["PATH"] = f"{CAD_BIN}:{ENV.get('PATH', '')}"
 
 
 def run_sby(sby_file: Path, workdir: Path) -> tuple[bool, str]:

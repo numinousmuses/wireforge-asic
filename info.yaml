@@ -5,7 +5,7 @@ project:
   discord: ""
   description: "Dual symmetric 1-cycle Protocol Execution Cores + 128B 4-bank zero-copy ownership-transfer ring + direct reflex tables + programmable CRC/bit-stuffer/CDR"
   language: "Verilog"
-  clock_hz: 100000000
+  clock_hz: 60000000
   tiles: "8x4"
   top_module: "tt_um_joshua_wireforge"
   source_files:

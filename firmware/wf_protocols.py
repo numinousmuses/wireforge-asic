@@ -206,14 +206,16 @@ def ethernet_10baset_rx(half_bit_clks: int = 5, lane: int = 1, sync_bypass: bool
                     p.set_reflex_entry(st, sym, a.pack_reflex(0, err=True, exit_loop=True))
 
     p.label("idle")
-    p.wait_pin(1, 1)                                      # wait for carrier valid
     p.set_rstate(0)
     p.ring_op(a.RING_CLR_ISR)
+    p.wait_pin(1, 1)                                      # wait for carrier valid
     p.set_cdr(0)
+    p.label("resync")
     # Phase 1: Lock onto Ethernet SFD 0xD5 via REFLEX!
     p.reflex_step(pin_base=0, use_cdr=True, auto_push=False, crc=False,
                   stay_loop=True, exit_on_match=True, clr_on_match=True)
-    p.jmp(a.JMP_ERR_FLAG, "idle")
+    # On Manchester phase-error during preamble, slip by ~1 half-bit and re-lock!
+    p.jmp(a.JMP_ERR_FLAG, "resync_slip")
     # Phase 2: Reset CRC-32 and stream entire frame directly into ownership ring!
     p.crc_op(a.CRC_RESET)
     p.reflex_step(pin_base=0, use_cdr=True, auto_push=True, crc=True,
@@ -221,6 +223,13 @@ def ethernet_10baset_rx(half_bit_clks: int = 5, lane: int = 1, sync_bypass: bool
     # Phase 3: End of carrier -> verify hardware CRC-32 residue!
     p.crc_op(a.CRC_CHECK)
     p.halt()
+    p.label("resync_slip")
+    p.set_rstate(0)
+    p.ring_op(a.RING_CLR_ISR)
+    if half_bit_clks > 3:
+        p.sleep(half_bit_clks - 3)
+    p.jmp(a.JMP_PIN1_HI, "resync")
+    p.jmp(a.JMP_ALWAYS, "idle")
     return p
 
 
@@ -327,30 +336,48 @@ def bridge_uart_to_spi(uart_bit_clks: int = 10) -> tuple[a.LaneProgram, a.LanePr
 
 
 # ---------------------------------------------------------------------------
-# 10. Classical CAN 2.0A Bit-Stuffed + CRC-15 Transmitter (100% Firmware!)
+# 10. Classical CAN 2.0A Bit-Stuffed + CRC-15 Transmitter (100% ISO 11898!)
+#     Zero-jitter cycle-balanced loop: EVERY data bit, stuffed bit, and all
+#     15 MSB-first CRC-15 bits last EXACTLY bit_clks clocks (min bit_clks=5)!
 # ---------------------------------------------------------------------------
 def can_tx_frame(bit_clks: int = 10, nbytes: int = 4, lane: int = 0) -> a.LaneProgram:
+    if bit_clks < 5:
+        raise ValueError("can_tx_frame requires bit_clks >= 5")
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_TX_ONLY, shift_lsb=False, stuff_k=5, stuff_pol_ones=False)
     # CAN CRC-15 polynomial: x^15 + x^14 + x^10 + x^8 + x^7 + x^4 + x^3 + 1 = 0x4599
     p.cfg_crc(poly=0x4599, seed=0x0000, width=a.CRC_15, lsb_first=False)
     p.cfg_init(pc=0, val=1, oe=1)  # recessive HIGH idle
     p.crc_op(a.CRC_RESET)
-    p.set_x(nbytes * 8 - 1)
+    p.set_rstate(0)  # reset ones_cnt to 0 cleanly
+    p.set_x(nbytes - 1)
+    p.label("next_byte")
+    p.ring_op(a.RING_PULL)
     p.label("send_bits")
-    p.out(a.OUT_PINS_VAL, width=1, pin=0, auto_pull=True, crc=True, stuff=True)
-    if bit_clks > 2:
-        p.sleep(bit_clks - 2)
-    p.jmp(a.JMP_X_DEC, "send_bits")
-    # Append 15-bit hardware CRC (MSB-first -> 2 bytes popped/shifted)
-    p.crc_op(a.CRC_POP_OSR)
-    p.set_x(7)
+    # Every path from send_bits back to send_bits (or into crc_hi) is EXACTLY bit_clks:
+    #   Normal bit: OUT(1) + sleep(bit_clks-4) + JMP_OSR_EMPTY(1) + NOP(1) + JMP_ALWAYS(1) = bit_clks
+    #   Byte end:   OUT(1) + sleep(bit_clks-4) + JMP_OSR_EMPTY(1) + JMP_X_DEC(1) + RING_PULL/CRC_POP(1) = bit_clks
+    p.out(a.OUT_PINS_VAL, width=1, pin=0, auto_pull=False, crc=True, stuff=True)
+    p.sleep(bit_clks - 4)
+    p.jmp(a.JMP_OSR_EMPTY, "byte_done")
+    p.nop()
+    p.jmp(a.JMP_ALWAYS, "send_bits")
+    p.label("byte_done")
+    p.jmp(a.JMP_X_DEC, "next_byte")
+    # Append full 15-bit MSB-first hardware CRC-15 (8 upper bits + 7 lower bits), bit-stuffed!
+    p.crc_op(a.CRC_POP_OSR, tail7=False)
+    p.label("crc_hi")
+    p.out(a.OUT_PINS_VAL, width=1, pin=0, stuff=True)
+    p.sleep(bit_clks - 3)
+    p.jmp(a.JMP_OSR_EMPTY, "crc_hi_done")
+    p.jmp(a.JMP_ALWAYS, "crc_hi")
+    p.label("crc_hi_done")
+    p.crc_op(a.CRC_POP_OSR, tail7=True)
     p.label("crc_lo")
     p.out(a.OUT_PINS_VAL, width=1, pin=0, stuff=True)
-    if bit_clks > 2:
-        p.sleep(bit_clks - 2)
-    p.jmp(a.JMP_X_DEC, "crc_lo")
-    p.set_pins(mask=1, val=1)  # CRC delimiter + EOF recessive
+    p.sleep(bit_clks - 2)
+    p.jmp(a.JMP_OSR_NOT_EMPTY, "crc_lo")
+    p.set_pins(mask=1, val=1)  # unstuffed CRC delimiter + EOF recessive
     p.halt()
     return p
 

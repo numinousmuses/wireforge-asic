@@ -247,8 +247,8 @@ module wf_pec #(
     wire dup_ext_wait    = (op == 4'd4) && imm[5] && !(imm[4] ? pin_rise[cfg_side_pin] : pin_fall[cfg_side_pin]);
     wire dup_stalled     = dup_ext_wait || (dup_need_pull && !ring_tx_valid);
 
-    // OUT / RING stall checks
-    wire out_need_pull   = (op == 4'd2) && imm[2] && (osr_cnt == 4'd0);
+    // OUT / RING stall checks (do NOT pull a new byte when emitting a bit-stuffed override!)
+    wire out_need_pull   = (op == 4'd2) && imm[2] && (osr_cnt == 4'd0) && !(imm[0] && stuff_hit);
     wire out_stalled     = out_need_pull && !ring_tx_valid;
     wire ring_stalled    = (op == 4'd5) && (((imm[2:0] == 3'd0) && !ring_tx_valid) ||
                                             ((imm[2:0] == 3'd2) && !ring_rx_ready));
@@ -265,7 +265,7 @@ module wf_pec #(
         ring_rx_data = isr;
         if (can_exec) begin
             // Auto-pull on OUT or DUPLEX LAUNCH
-            if ((op == 4'd2 && imm[2] && osr_cnt == 4'd0 && ring_tx_valid) ||
+            if ((op == 4'd2 && imm[2] && osr_cnt == 4'd0 && !(imm[0] && stuff_hit) && ring_tx_valid) ||
                 (op == 4'd4 && !imm[10] && osr_cnt == 4'd0 && ring_tx_valid) ||
                 (op == 4'd5 && (imm[2:0] == 3'd0 || imm[2:0] == 3'd1) && ring_tx_valid))
                 ring_tx_pop = 1'b1;
@@ -516,7 +516,8 @@ module wf_pec #(
                             // Bit-stuffing override on TX (1-bit mode)
                             if (imm[0] && stuff_hit) begin
                                 tx_bit      = cfg_stuff_pol ? 1'b0 : ~prev_tx_bit;
-                                ones_cnt    <= 3'd0;
+                                // ISO 11898 CAN (!cfg_stuff_pol) counts the stuffed bit as bit 1 of the next run!
+                                ones_cnt    <= cfg_stuff_pol ? 3'd0 : 3'd1;
                                 prev_tx_bit <= tx_bit;
                                 // Drive stuffed bit without consuming OSR!
                                 case (imm[10:8])
@@ -634,7 +635,7 @@ module wf_pec #(
                                 if (do_skip) begin
                                     if (cfg_stuff_pol && rx_bit)
                                         stuff_err <= 1'b1;
-                                    ones_cnt <= 3'd0;
+                                    ones_cnt <= cfg_stuff_pol ? 3'd0 : 3'd1;
                                 end else if (cfg_stuff_pol) begin
                                     ones_cnt <= rx_bit ? (ones_cnt + 3'd1) : 3'd0;
                                 end else begin
@@ -845,7 +846,7 @@ module wf_pec #(
                                         if (do_skip) begin
                                             if (cfg_stuff_pol && rfx_bit)
                                                 stuff_err <= 1'b1;
-                                            ones_cnt <= 3'd0;
+                                            ones_cnt <= cfg_stuff_pol ? 3'd0 : 3'd1;
                                         end else if (cfg_stuff_pol) begin
                                             ones_cnt <= rfx_bit ? (ones_cnt + 3'd1) : 3'd0;
                                         end else begin
@@ -912,11 +913,23 @@ module wf_pec #(
                                     crc_reg <= cfg_crc_seed;
                                     crc_ok  <= 1'b0;
                                 end
-                                3'd1: begin // POP_OSR: load next CRC byte into OSR (invert if imm[3])
-                                    crc_byte_out = imm[3] ? ~crc_reg[7:0] : crc_reg[7:0];
+                                3'd1: begin // POP_OSR: load next CRC byte (LSB or MSB-first; imm[3]=invert, imm[4]=7-bit tail for CRC-15!)
+                                    if (cfg_crc_lsb) begin
+                                        crc_byte_out = imm[3] ? ~crc_reg[7:0] : crc_reg[7:0];
+                                        crc_reg      <= {8'd0, crc_reg[31:8]};
+                                    end else begin
+                                        case (cfg_crc_width)
+                                            3'd0: crc_byte_out = {crc_reg[4:0], 3'd0};
+                                            3'd1: crc_byte_out = crc_reg[7:0];
+                                            3'd2: crc_byte_out = crc_reg[14:7];
+                                            3'd3: crc_byte_out = crc_reg[15:8];
+                                            default: crc_byte_out = crc_reg[31:24];
+                                        endcase
+                                        if (imm[3]) crc_byte_out = ~crc_byte_out;
+                                        crc_reg <= {crc_reg[23:0], 8'd0};
+                                    end
                                     osr     <= crc_byte_out;
-                                    osr_cnt <= 4'd8;
-                                    crc_reg <= {8'd0, crc_reg[31:8]};
+                                    osr_cnt <= imm[4] ? 4'd7 : 4'd8;
                                 end
                                 3'd2: begin
                                     crc_ok <= (crc_reg == cfg_crc_magic);

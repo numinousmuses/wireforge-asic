@@ -7,13 +7,16 @@ FF count, and ABC static timing (stime) critical-path delay in ps!
 
 from __future__ import annotations
 import json
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-YOSYS = "/Users/joshuaokolo/tools/oss-cad-suite/bin/yosys"
-TT_8X4_CORE_UM2 = 1_208_170.0  # Exact Tiny Tapeout 8x4 IHP SG13CMOS5L core area
+CAD_BIN = Path(os.environ.get("OSS_CAD_BIN", "/Users/joshuaokolo/tools/oss-cad-suite/bin"))
+YOSYS = str(CAD_BIN / "yosys") if (CAD_BIN / "yosys").exists() else (shutil.which("yosys") or "yosys")
+TT_8X4_CORE_UM2 = 1_225_257.0  # Exact Tiny Tapeout 8x4 IHP SG13CMOS5L tile area (1724.16 x 710.64 um)
 
 RTL_FILES = " ".join(
     str(ROOT / "src" / f)
