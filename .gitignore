@@ -1,0 +1,9 @@
+synth/*.lib
+synth/*.log
+synth/wireforge_*.v
+__pycache__/
+*.pyc
+*.vvp
+*.vcd
+benchmarks/package/
+benchmarks/node_modules/

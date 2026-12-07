@@ -1,0 +1,13 @@
+[options]
+mode prove
+depth 12
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal wf_ring_fabric.v
+prep -top wf_ring_fabric
+
+[files]
+../src/wf_ring_fabric.v

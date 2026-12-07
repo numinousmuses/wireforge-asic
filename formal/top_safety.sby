@@ -1,0 +1,17 @@
+[options]
+mode prove
+depth 6
+multiclock on
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal wf_cfg_port.v wf_trigger.v sub_stubs.v tt_um_joshua_wireforge.v
+prep -top tt_um_joshua_wireforge
+
+[files]
+../src/wf_cfg_port.v
+../src/wf_trigger.v
+sub_stubs.v
+../src/tt_um_joshua_wireforge.v

@@ -1,0 +1,53 @@
+[
+  {
+    "half": 1,
+    "phasePs": 1,
+    "period": 896,
+    "offset": 0,
+    "fifoWords": 4,
+    "totalCycles": 152772,
+    "pack": 4,
+    "stall": 3,
+    "bypass": false,
+    "bytes": 4096,
+    "span": 152560,
+    "probes": 2877,
+    "acks": 2877,
+    "worst": 3,
+    "bytes_per_second_each": 1608672
+  },
+  {
+    "half": 1,
+    "phasePs": 1,
+    "period": 896,
+    "offset": 0,
+    "fifoWords": 4,
+    "totalCycles": 65536,
+    "pack": 4,
+    "stall": 0,
+    "bypass": false,
+    "bytes": 4096,
+    "span": 65520,
+    "probes": 1235,
+    "acks": 1235,
+    "worst": 3,
+    "bytes_per_second_each": 3750000
+  },
+  {
+    "half": 1,
+    "phasePs": 1,
+    "period": 896,
+    "offset": 0,
+    "fifoWords": 4,
+    "totalCycles": 153218,
+    "pack": 4,
+    "stall": 2,
+    "bypass": false,
+    "bytes": 4096,
+    "span": 152560,
+    "probes": 2877,
+    "acks": 2877,
+    "worst": 3,
+    "bytes_per_second_each": 1603989
+  }
+]

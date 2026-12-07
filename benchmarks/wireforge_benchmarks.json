@@ -1,0 +1,127 @@
+{
+  "wireforge_runs": [
+    {
+      "label": "WF 60MHz SPI (Continuous)",
+      "clk_mhz": 60,
+      "width_bits": 1,
+      "cycles": 65542,
+      "bytes_per_sec": 3749656.7,
+      "mb_per_sec": 3.75,
+      "trig_acked": 1237,
+      "max_trig_ns": 33.332,
+      "mosi_errs": 0,
+      "rx_errs": 0,
+      "vs_pio_60": 1.0
+    },
+    {
+      "label": "WF 60MHz SPI (Simul 12.8us gap)",
+      "clk_mhz": 60,
+      "width_bits": 1,
+      "cycles": 66306,
+      "bytes_per_sec": 3706451.9,
+      "mb_per_sec": 3.706,
+      "trig_acked": 1251,
+      "max_trig_ns": 33.332,
+      "mosi_errs": 0,
+      "rx_errs": 0,
+      "vs_pio_60": 2.31
+    },
+    {
+      "label": "WF 60MHz SPI (Stagger 12.8us gap)",
+      "clk_mhz": 60,
+      "width_bits": 1,
+      "cycles": 65914,
+      "bytes_per_sec": 3728494.7,
+      "mb_per_sec": 3.728,
+      "trig_acked": 1244,
+      "max_trig_ns": 33.332,
+      "mosi_errs": 0,
+      "rx_errs": 0,
+      "vs_pio_60": 2.32
+    },
+    {
+      "label": "WF 60MHz SPI (Extreme 25.6us gap)",
+      "clk_mhz": 60,
+      "width_bits": 1,
+      "cycles": 106612,
+      "bytes_per_sec": 2305181.4,
+      "mb_per_sec": 2.305,
+      "trig_acked": 2012,
+      "max_trig_ns": 33.332,
+      "mosi_errs": 0,
+      "rx_errs": 0,
+      "vs_pio_60": 1.44
+    },
+    {
+      "label": "WF 100MHz SPI (Continuous)",
+      "clk_mhz": 100,
+      "width_bits": 1,
+      "cycles": 65542,
+      "bytes_per_sec": 6249427.8,
+      "mb_per_sec": 6.249,
+      "trig_acked": 1237,
+      "max_trig_ns": 20.0,
+      "mosi_errs": 0,
+      "rx_errs": 0,
+      "vs_pio_60": 1.67
+    },
+    {
+      "label": "WF 100MHz SPI (Simul 12.8us gap)",
+      "clk_mhz": 100,
+      "width_bits": 1,
+      "cycles": 90228,
+      "bytes_per_sec": 4539610.8,
+      "mb_per_sec": 4.54,
+      "trig_acked": 1703,
+      "max_trig_ns": 20.0,
+      "mosi_errs": 0,
+      "rx_errs": 0,
+      "vs_pio_60": 2.83
+    },
+    {
+      "label": "WF 100MHz SPI (Stagger 12.8us gap)",
+      "clk_mhz": 100,
+      "width_bits": 1,
+      "cycles": 90844,
+      "bytes_per_sec": 4508828.3,
+      "mb_per_sec": 4.509,
+      "trig_acked": 1714,
+      "max_trig_ns": 20.0,
+      "mosi_errs": 0,
+      "rx_errs": 0,
+      "vs_pio_60": 2.8
+    },
+    {
+      "label": "WF 100MHz QSPI 4-bit (Continuous)",
+      "clk_mhz": 100,
+      "width_bits": 4,
+      "cycles": 16390,
+      "bytes_per_sec": 24990848.1,
+      "mb_per_sec": 24.991,
+      "trig_acked": 309,
+      "max_trig_ns": 20.0,
+      "mosi_errs": 0,
+      "rx_errs": 0,
+      "vs_pio_60": 6.66
+    }
+  ],
+  "pio_60mhz_ref": {
+    "cont_60": {
+      "cycles": 65536,
+      "bps": 3750000.0
+    },
+    "sim12p8_60": {
+      "cycles": 153218,
+      "bps": 1603989.0
+    },
+    "stag12p8_60": {
+      "cycles": 152772,
+      "bps": 1608672.0
+    }
+  },
+  "prior78_60mhz_ref": {
+    "cont_60": 3749771.0,
+    "sim12p8_60": 3706452.0,
+    "stag12p8_60": 3728495.0
+  }
+}
