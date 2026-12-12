@@ -255,7 +255,7 @@ endmodule
                            capture_output=True, text=True)
         if c.returncode != 0:
             raise RuntimeError(f"Compile error for {label}:\n{c.stderr}")
-        r = subprocess.run([VVP, str(vvp_p)], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([VVP, str(vvp_p)], capture_output=True, text=True, timeout=180)
         line = [l for l in r.stdout.splitlines() if l.startswith("RESULT ")][0]
         kv = dict(tok.split("=") for tok in line.split()[1:])
         cycles = int(kv["cycles"])

@@ -31,8 +31,8 @@ pinout:
   uo[3]: "Host RX nibble bit 3"
   uo[4]: "Host TX ready"
   uo[5]: "Host RX valid"
-  uo[6]: "Status bit 0 (PEC0 done / CRC_OK / ring_occ / event)"
-  uo[7]: "Status bit 1 (PEC1 done / CRC_OK / trig_ack / event)"
+  uo[6]: "Status bit 0 (PEC0 done / CRC_OK / ring_occ / event / sticky err)"
+  uo[7]: "Status bit 1 (PEC1 done / CRC_OK / trig_ack / event / sticky err)"
 
   uio[0]: "PEC0 pin 0 (SCLK / SCL / UART TX / USB D+ / 1-Wire / SENT)"
   uio[1]: "PEC0 pin 1 (MOSI / QIO0 / SDA / UART RX / USB D-)"

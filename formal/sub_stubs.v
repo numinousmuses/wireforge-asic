@@ -3,7 +3,7 @@
 // STRONGER than proving against concrete internals: safety holds for ALL possible
 // internal states and outputs of both PECs and the ring fabric!
 module wf_pec #(parameter WIDE_PINS = 1) (
-    input wire clk, rst, run, we_imem,
+    input wire clk, rst, run, err_clear, we_imem,
     input wire [5:0] w_imem_addr, input wire [19:0] w_imem_data,
     input wire we_reflex, input wire [3:0] w_reflex_addr, input wire [11:0] w_reflex_data,
     input wire we_cfg, input wire [3:0] w_cfg_addr, input wire [15:0] w_cfg_data,
@@ -11,15 +11,19 @@ module wf_pec #(parameter WIDE_PINS = 1) (
     output wire [7:0] ring_rx_data, output wire ring_rx_push, input wire ring_rx_ready,
     input wire [7:0] pin_raw_in, output wire [7:0] pin_val, output wire [7:0] pin_oe,
     input wire [3:0] peer_evt_in, output wire [3:0] peer_evt_out,
-    output wire done, output wire crc_ok_out, output wire [1:0] slot_mode_out
+    output wire done, output wire crc_ok_out, output wire [1:0] slot_mode_out,
+    output wire stuff_err_out, output wire reflex_err_out,
+    output wire rx_overrun_out, output wire tx_underrun_out
 );
-    (* anyseq *) reg r_tx_pop, r_rx_push, r_done, r_crc;
+    (* anyseq *) reg r_tx_pop, r_rx_push, r_done, r_crc, r_se, r_re, r_ro, r_tu;
     (* anyseq *) reg [7:0] r_rx_data, r_val, r_oe;
     (* anyseq *) reg [3:0] r_evt;
     (* anyseq *) reg [1:0] r_sm;
     assign ring_tx_pop = r_tx_pop; assign ring_rx_data = r_rx_data; assign ring_rx_push = r_rx_push;
     assign pin_val = r_val; assign pin_oe = r_oe; assign peer_evt_out = r_evt;
     assign done = r_done; assign crc_ok_out = r_crc; assign slot_mode_out = r_sm;
+    assign stuff_err_out = r_se; assign reflex_err_out = r_re;
+    assign rx_overrun_out = r_ro; assign tx_underrun_out = r_tu;
 endmodule
 
 module wf_ring_fabric (

@@ -14,12 +14,17 @@ import wf_asm as a
 # 1. Streaming Full-Duplex SPI Controller (ALL 4 Modes 0/1/2/3 @ f_clk / 2!)
 #    Only 2 instructions! Runs at 50 MHz SCLK @ 100 MHz core = 6.25 MB/s!
 # ---------------------------------------------------------------------------
-def spi_stream_controller(mode: int = 0, lane: int = 0, sync_bypass: bool = True) -> a.LaneProgram:
+def spi_stream_controller(
+    mode: int = 0,
+    lane: int = 0,
+    sync_bypass: bool = True,
+    dup_delay: bool = False,
+) -> a.LaneProgram:
     cpol = (mode >> 1) & 1
     cpha = mode & 1
     lead = 1 - cpol
     p = a.LaneProgram(lane=lane)
-    p.cfg_mode(slot_mode=a.SLOT_DUPLEX, shift_lsb=False, sync_bypass=sync_bypass)
+    p.cfg_mode(slot_mode=a.SLOT_DUPLEX, shift_lsb=False, sync_bypass=sync_bypass, dup_delay=dup_delay)
     p.cfg_pins(side_pin=0, tx_pin=1, rx_pin=2)
     # pin0=SCLK(out), pin1=MOSI(out), pin2=MISO(in)
     p.cfg_init(pc=0, val=cpol, oe=0b0011)
@@ -63,9 +68,14 @@ def spi_stream_target(mode: int = 0, lane: int = 0, sync_bypass: bool = True) ->
 # 3. 4-Bit Quad-SPI (QSPI) Streaming Controller @ f_clk / 2 = 25.0 MB/s!
 #    Uses pins {6,5,2,1} as 4-bit IO bus, pin 0 as SCLK (with wide_pin_en=1).
 # ---------------------------------------------------------------------------
-def qspi_stream_controller(lane: int = 0, tx_oe: bool = True, sync_bypass: bool = True) -> a.LaneProgram:
+def qspi_stream_controller(
+    lane: int = 0,
+    tx_oe: bool = True,
+    sync_bypass: bool = True,
+    dup_delay: bool = False,
+) -> a.LaneProgram:
     p = a.LaneProgram(lane=lane)
-    p.cfg_mode(slot_mode=a.SLOT_DUPLEX, shift_lsb=False, sync_bypass=sync_bypass)
+    p.cfg_mode(slot_mode=a.SLOT_DUPLEX, shift_lsb=False, sync_bypass=sync_bypass, dup_delay=dup_delay)
     p.cfg_pins(side_pin=0, tx_pin=1, rx_pin=2)
     p.cfg_init(pc=0, val=0, oe=0b0111 if tx_oe else 0b0001)
     # Enable upper QSPI pins uio[6:5] as outputs when driving
@@ -103,7 +113,7 @@ def uart_tx_stream(bit_clks: int = 10, lane: int = 0) -> a.LaneProgram:
     return p
 
 
-def uart_rx_stream(bit_clks: int = 10, lane: int = 0, rx_pin: int = 1, sync_bypass: bool = True) -> a.LaneProgram:
+def uart_rx_stream(bit_clks: int = 10, lane: int = 0, rx_pin: int = 1, sync_bypass: bool = False) -> a.LaneProgram:
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_RX_ONLY, shift_lsb=True, sync_bypass=sync_bypass)
     p.cfg_init(pc=0, val=0, oe=0)
@@ -127,7 +137,7 @@ def uart_rx_stream(bit_clks: int = 10, lane: int = 0, rx_pin: int = 1, sync_bypa
 # 5. I2C Controller with Real Hardware Clock Stretching (Open-Drain SCL/SDA!)
 #    pin0 = SCL (open-drain), pin1 = SDA (open-drain).
 # ---------------------------------------------------------------------------
-def i2c_controller_stretch(half_clks: int = 25, lane: int = 0, sync_bypass: bool = True) -> a.LaneProgram:
+def i2c_controller_stretch(half_clks: int = 25, lane: int = 0, sync_bypass: bool = False) -> a.LaneProgram:
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_DUPLEX, shift_lsb=False, sync_bypass=sync_bypass)
     # Open-drain: pin_val always 0, pin_oe=1 pulls low, pin_oe=0 releases high!
@@ -173,7 +183,7 @@ def i2c_controller_stretch(half_clks: int = 25, lane: int = 0, sync_bypass: bool
 #    REFLEX decodes Manchester transitions -> SYNC on SFD 0xD5 -> streams bytes
 #    into ownership ring -> hardware CRC-32 checks residue == 0xDEBB20E3!
 # ---------------------------------------------------------------------------
-def ethernet_10baset_rx(half_bit_clks: int = 5, lane: int = 1, sync_bypass: bool = True) -> a.LaneProgram:
+def ethernet_10baset_rx(half_bit_clks: int = 5, lane: int = 1, sync_bypass: bool = False) -> a.LaneProgram:
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_RX_ONLY, shift_lsb=True, sync_bypass=sync_bypass)
     p.cfg_cdr(period=half_bit_clks, pin=0, edge_en=True)
@@ -240,7 +250,7 @@ def ethernet_10baset_rx(half_bit_clks: int = 5, lane: int = 1, sync_bypass: bool
 #    Uses REFLEX for NRZI diff decode + SE0/EOP detect, hardware K=6 bit-unstuff,
 #    SYNC 0x80 match, ring streaming, and hardware CRC-16 magic check (0xB001)!
 # ---------------------------------------------------------------------------
-def usb_nrzi_rx(bit_clks: int = 8, full_speed: bool = True, lane: int = 0, sync_bypass: bool = True) -> a.LaneProgram:
+def usb_nrzi_rx(bit_clks: int = 8, full_speed: bool = True, lane: int = 0, sync_bypass: bool = False) -> a.LaneProgram:
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_RX_ONLY, shift_lsb=True, stuff_k=6, stuff_pol_ones=True, sync_bypass=sync_bypass)
     p.cfg_cdr(period=bit_clks, pin=0, edge_en=True)
@@ -385,7 +395,7 @@ def can_tx_frame(bit_clks: int = 10, nbytes: int = 4, lane: int = 0) -> a.LanePr
 # ---------------------------------------------------------------------------
 # 11. 1-Wire DS18B20 Presence Detect + Byte TX/RX (Open-Drain!)
 # ---------------------------------------------------------------------------
-def onewire_txrx(clk_mhz: int = 100, lane: int = 0, sync_bypass: bool = True) -> a.LaneProgram:
+def onewire_txrx(clk_mhz: int = 100, lane: int = 0, sync_bypass: bool = False) -> a.LaneProgram:
     """1-Wire reset + presence detect + 1-byte LSB-first TX using loop counter Y."""
     us = clk_mhz
     p = a.LaneProgram(lane=lane)

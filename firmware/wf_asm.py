@@ -206,8 +206,9 @@ def cfg_push_cmd(lane: int, byte: int) -> int:
     return pack_cmd(CMD_PUSH, lane & 1, byte & 0xFF)
 
 
-def status_sel_cmd(sel: int) -> int:
-    return pack_cmd(CMD_STATUS, 0, sel & 3)
+def status_sel_cmd(sel: int, slow_host: bool = False, err_clear: bool = False) -> int:
+    val = (sel & 7) | (int(slow_host) << 3) | (int(err_clear) << 4)
+    return pack_cmd(CMD_STATUS, 0, val)
 
 
 @dataclass
@@ -456,6 +457,7 @@ class LaneProgram:
         stuff_k: int = 0,
         stuff_pol_ones: bool = True,
         sync_bypass: bool = False,
+        dup_delay: bool = False,
     ) -> "LaneProgram":
         cur = self._cfgs.get(CFG_MODE, 0)
         cur = (
@@ -465,6 +467,7 @@ class LaneProgram:
             | ((slot_mode & 3) << 8)
             | (int(sync_bypass) << 10)
             | (int(stuff_pol_ones) << 11)
+            | (int(dup_delay) << 12)
         )
         self._cfgs[CFG_MODE] = cur
         return self

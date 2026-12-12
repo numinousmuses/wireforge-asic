@@ -846,16 +846,656 @@ def test_sent_post_freeze() -> Tuple[bool, str]:
     return run_sv_test("sent_post_freeze", body)
 
 
+def crc15_can(bits: List[int]) -> int:
+    crc = 0
+    for b in bits:
+        fb = ((crc >> 14) & 1) ^ b
+        crc = ((crc << 1) & 0x7FFF) ^ (0x4599 if fb else 0)
+    return crc
+
+
+def test_spi_dup_delay_high_latency() -> Tuple[bool, str]:
+    """Verify cfg_dup_delay=1 lets 30 MHz SPI (@60 MHz core) survive 20 ns pad+slave round-trip (while dup_delay=0 fails)."""
+    tx_bytes = [(i * 41 + 0x1D) & 0xFF for i in range(16)]
+    rx_bytes = [(i * 67 + 0xA3) & 0xFF for i in range(16)]
+    tx_init = "\n".join(
+        f"        tx_vec[{i}] = 8'h{b:02x}; rx_vec[{i}] = 8'h{r:02x};"
+        for i, (b, r) in enumerate(zip(tx_bytes, rx_bytes))
+    )
+
+    def make_body(dup_delay: bool) -> str:
+        p = proto.spi_stream_controller(mode=0, lane=0, sync_bypass=True, dup_delay=dup_delay)
+        return f"""
+`timescale 1ns/1ps
+module tb;
+    reg clk = 0;
+    reg rst_n = 0;
+    reg ena = 1;
+    reg [7:0] ui_in = 0;
+    wire [7:0] uo_out;
+    reg [7:0] ext_drv = 8'h00;
+    reg [7:0] ext_oe  = 8'h00;
+    wire [7:0] uio_out, uio_oe;
+    wire [7:0] uio_in;
+    genvar g;
+    generate
+        for (g = 0; g < 8; g = g + 1) begin : bus_g
+            assign uio_in[g] = uio_oe[g] ? uio_out[g] : ext_oe[g] ? ext_drv[g] : 1'b0;
+        end
+    endgenerate
+
+    // 60 MHz ASIC clock (16.666 ns period -> 30 MHz SPI SCLK!)
+    always #8.333 clk = ~clk;
+
+    tt_um_joshua_wireforge dut (
+        .ui_in(ui_in), .uo_out(uo_out),
+        .uio_in(uio_in), .uio_out(uio_out), .uio_oe(uio_oe),
+        .ena(ena), .clk(clk), .rst_n(rst_n)
+    );
+
+    wire [3:0] host_rx_nib = uo_out[3:0];
+    wire       host_tx_rdy = uo_out[4];
+    wire       host_rx_val = uo_out[5];
+
+    task automatic send_cmd(input [31:0] w);
+        integer k;
+        begin
+            for (k = 7; k >= 0; k = k - 1) begin
+                @(negedge clk);
+                ui_in = {{2'b01, 1'b0, 1'b1, w[k*4 +: 4]}};
+            end
+            @(negedge clk); ui_in = 8'b0110_0000;
+            @(negedge clk); ui_in = 8'd0;
+        end
+    endtask
+
+    task automatic host_push_byte(input [7:0] b);
+        begin
+            @(negedge clk); ui_in = {{4'b0001, b[7:4]}};
+            @(posedge clk); while (!host_tx_rdy) @(posedge clk);
+            @(negedge clk); ui_in = {{4'b0001, b[3:0]}};
+            @(posedge clk); while (!host_tx_rdy) @(posedge clk);
+            @(negedge clk); ui_in = 8'd0;
+        end
+    endtask
+
+    task automatic host_pop_byte(output [7:0] b);
+        integer guard;
+        begin
+            guard = 0;
+            @(negedge clk); ui_in = 8'b0010_0000;
+            @(posedge clk);
+            while (!host_rx_val && guard < 20000) begin @(posedge clk); guard = guard + 1; end
+            b[7:4] = host_rx_nib;
+            @(posedge clk);
+            guard = 0;
+            while (!host_rx_val && guard < 20000) begin @(posedge clk); guard = guard + 1; end
+            b[3:0] = host_rx_nib;
+            @(negedge clk); ui_in = 8'd0;
+        end
+    endtask
+
+    reg [7:0] tx_vec [0:15];
+    reg [7:0] rx_vec [0:15];
+    reg [7:0] got_host;
+    integer i, mism = 0, peer_byte = 0, peer_bit = 7;
+    reg peer_en = 0;
+
+    // High-latency external SPI slave + TT mux round-trip = 20 ns (> 16.666 ns clock period!)
+    always @(posedge peer_en) begin
+        peer_byte = 0; peer_bit = 7;
+        ext_oe[2] = 1'b1;
+        ext_drv[2] = rx_vec[0][7];
+    end
+    always @(posedge uio_in[0] or negedge uio_in[0]) begin
+        if (peer_en) begin
+            if (uio_in[0] === 1'b1) begin
+                if (peer_bit == 0) begin peer_byte = peer_byte + 1; peer_bit = 7; end
+                else peer_bit = peer_bit - 1;
+            end else if (uio_in[0] === 1'b0 && peer_byte < 16) begin
+                ext_drv[2] <= #20 rx_vec[peer_byte][peer_bit];
+            end
+        end
+    end
+
+    initial begin
+{tx_init}
+        rst_n = 0; repeat (4) @(posedge clk); rst_n = 1; repeat (3) @(posedge clk);
+        {sv_cmd_lines(p.to_commands())}
+        for (i = 0; i < 16; i = i + 1) host_push_byte(tx_vec[i]);
+        peer_en = 1;
+        send_cmd(32'h{a.global_ctrl_cmd(pec0_run=True, ring_mode=a.RING_UNIFIED_128):08x});
+        for (i = 0; i < 16; i = i + 1) begin
+            host_pop_byte(got_host);
+            if (got_host !== rx_vec[i]) mism = mism + 1;
+        end
+        if (mism == 0) $display("PASS: dup_delay={int(dup_delay)} 16/16 exact @ 30MHz SCLK + 20ns RT");
+        else           $display("FAIL: dup_delay={int(dup_delay)} mismatches=%0d/16 @ 20ns RT", mism);
+        $finish;
+    end
+endmodule
+"""
+
+    def run_custom(tag: str, sv: str) -> Tuple[bool, str]:
+        with tempfile.TemporaryDirectory(prefix=f"wf_{tag}_") as td:
+            tb_p, vvp_p = Path(td) / "tb.sv", Path(td) / "sim.vvp"
+            tb_p.write_text(sv)
+            c = subprocess.run([IVERILOG, "-g2012", "-s", "tb", "-o", str(vvp_p), *RTL_FILES, str(tb_p)], capture_output=True, text=True)
+            if c.returncode != 0:
+                return False, c.stderr
+            r = subprocess.run([VVP, str(vvp_p)], capture_output=True, text=True, timeout=30)
+            out = (r.stdout + r.stderr).strip()
+            return ("PASS:" in out and "FAIL:" not in out), out
+
+    ok_neg, out_neg = run_custom("spi_rt_neg", make_body(False))
+    ok_pos, out_pos = run_custom("spi_rt_pos", make_body(True))
+    # Negative control MUST fail without dup_delay, and positive MUST pass with dup_delay=1!
+    ok = (not ok_neg) and ok_pos
+    return ok, f"without_delay=({out_neg.splitlines()[0]}) | with_delay=({out_pos.splitlines()[0]})"
+
+
+def test_slow_host_rp2350_mode() -> Tuple[bool, str]:
+    """Verify slow_host_mode=1 lets an async slow host (7-11 ASIC clks per strobe) load FW + stream SPI live."""
+    p = proto.spi_stream_controller(mode=0, lane=0, sync_bypass=True)
+    tx_bytes = [0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34, 0x56, 0x78]
+    rx_bytes = [0xCA, 0xFE, 0xBA, 0xBE, 0x87, 0x65, 0x43, 0x21]
+    tx_init = "\n".join(
+        f"        tx_vec[{i}] = 8'h{b:02x}; rx_vec[{i}] = 8'h{r:02x};"
+        for i, (b, r) in enumerate(zip(tx_bytes, rx_bytes))
+    )
+    slow_cmds = "\n".join(f"        send_cmd_slow(32'h{c:08x});" for c in p.to_commands())
+    body = f"""
+    reg [7:0] tx_vec [0:7];
+    reg [7:0] rx_vec [0:7];
+    reg [7:0] got_b;
+    integer i, peer_byte = 0, peer_bit = 7;
+    reg peer_en = 0;
+
+    // Simulate a slow RP2350 MicroPython host holding every strobe/commit HIGH for 9 full ASIC clocks!
+    task automatic send_cmd_slow(input [31:0] w);
+        integer k;
+        begin
+            for (k = 7; k >= 0; k = k - 1) begin
+                ui_in = {{2'b01, 2'b00, w[k*4 +: 4]}}; repeat (4) @(posedge clk);
+                ui_in = {{2'b01, 2'b01, w[k*4 +: 4]}}; repeat (9) @(posedge clk); // held HIGH 9 cycles!
+                ui_in = {{2'b01, 2'b00, w[k*4 +: 4]}}; repeat (4) @(posedge clk);
+            end
+            ui_in = 8'b0110_0000; repeat (9) @(posedge clk); // commit held HIGH 9 cycles!
+            ui_in = 8'b0100_0000; repeat (4) @(posedge clk);
+            ui_in = 8'd0;         repeat (4) @(posedge clk);
+        end
+    endtask
+
+    task automatic push_byte_slow(input [7:0] b);
+        begin
+            while (!host_tx_rdy) @(posedge clk);
+            ui_in = {{4'b0000, b[7:4]}}; repeat (3) @(posedge clk);
+            ui_in = {{4'b0001, b[7:4]}}; repeat (8) @(posedge clk); // held HIGH 8 cycles!
+            ui_in = {{4'b0000, b[7:4]}}; repeat (4) @(posedge clk);
+            while (!host_tx_rdy) @(posedge clk);
+            ui_in = {{4'b0000, b[3:0]}}; repeat (3) @(posedge clk);
+            ui_in = {{4'b0001, b[3:0]}}; repeat (8) @(posedge clk); // held HIGH 8 cycles!
+            ui_in = 8'd0;                repeat (4) @(posedge clk);
+        end
+    endtask
+
+    task automatic pop_byte_slow(output [7:0] b);
+        integer g;
+        begin
+            g = 0; while (!host_rx_val && g < 50000) begin @(posedge clk); g = g + 1; end
+            b[7:4] = host_rx_nib;
+            ui_in = 8'b0010_0000; repeat (8) @(posedge clk); // pop strobe held HIGH 8 cycles!
+            ui_in = 8'd0;         repeat (5) @(posedge clk);
+            g = 0; while (!host_rx_val && g < 50000) begin @(posedge clk); g = g + 1; end
+            b[3:0] = host_rx_nib;
+            ui_in = 8'b0010_0000; repeat (8) @(posedge clk);
+            ui_in = 8'd0;         repeat (5) @(posedge clk);
+        end
+    endtask
+
+    always @(posedge peer_en) begin
+        peer_byte = 0; peer_bit = 7; ext_oe[2] = 1'b1; ext_drv[2] = rx_vec[0][7];
+    end
+    always @(posedge uio_in[0] or negedge uio_in[0]) begin
+        if (peer_en) begin
+            if (uio_in[0] === 1'b1) begin
+                if (peer_bit == 0) begin peer_byte = peer_byte + 1; peer_bit = 7; end
+                else peer_bit = peer_bit - 1;
+            end else if (uio_in[0] === 1'b0 && peer_byte < 8)
+                ext_drv[2] <= #3 rx_vec[peer_byte][peer_bit];
+        end
+    end
+
+    initial begin
+{tx_init}
+        do_reset();
+        // Step 1: One stepped-clock command enables slow_host_mode=1
+        send_cmd(32'h{a.status_sel_cmd(0, slow_host=True):08x});
+        repeat (5) @(posedge clk);
+        // Step 2: Load entire SPI firmware + stream 8 bytes using slow multi-cycle strobes!
+{slow_cmds}
+        for (i = 0; i < 8; i = i + 1) push_byte_slow(tx_vec[i]);
+        peer_en = 1;
+        send_cmd_slow(32'h{a.global_ctrl_cmd(pec0_run=True, ring_mode=a.RING_UNIFIED_128):08x});
+        for (i = 0; i < 8; i = i + 1) begin
+            pop_byte_slow(got_b);
+            if (got_b !== rx_vec[i]) begin
+                $display("FAIL: slow_host RX[%0d] got %02x exp %02x", i, got_b, rx_vec[i]);
+                $finish;
+            end
+        end
+        $display("PASS: slow_host_mode=1 (RP2350 multi-cycle async strobes) loaded FW + streamed 8/8B SPI exact");
+        $finish;
+    end
+"""
+    return run_sv_test("slow_host", body)
+
+
+def test_sticky_telemetry_flags() -> Tuple[bool, str]:
+    """Verify sticky hardware tx_underrun, rx_overrun, and err_clear via status_sel=4/5."""
+    # Tiny PEC0 program:
+    #   1. RING_PULL_NOBLOCK on empty ring -> triggers tx_underrun!
+    #   2. Push 130 bytes into 128-slot RX_ONLY ring -> triggers rx_overrun!
+    #   3. HALT
+    p = a.LaneProgram(lane=0)
+    p.cfg_mode(slot_mode=a.SLOT_RX_ONLY, shift_lsb=False)
+    p.cfg_init(pc=0, val=0, oe=0)
+    p.ring_op(a.RING_PULL_NOBLOCK)        # empty TX ring -> sets tx_underrun!
+    p.set_x(130)
+    p.label("fill")
+    p.ring_op(a.RING_PUSH_NOBLOCK)        # after 128 pushes, 129th sets rx_overrun!
+    p.jmp(a.JMP_X_DEC, "fill")
+    p.halt()
+    body = f"""
+    initial begin
+        do_reset();
+        {sv_cmd_lines(p.to_commands())}
+        send_cmd(32'h{a.global_ctrl_cmd(pec0_run=True, ring_mode=a.RING_UNIFIED_128, ring_flush=True):08x});
+        repeat (400) @(posedge clk);
+        // Check status_sel=5 -> {{pec0_rx_overrun, pec0_tx_underrun}} must be 2'b11!
+        send_cmd(32'h{a.status_sel_cmd(5):08x});
+        repeat (2) @(posedge clk);
+        if ({{stat1, stat0}} !== 2'b11) begin
+            $display("FAIL: expected {{rx_overrun, tx_underrun}}=11, got %b", {{stat1, stat0}});
+            $finish;
+        end
+        // Check status_sel=4 -> pec0_err_any must be 1, pec1_err_any must be 0
+        send_cmd(32'h{a.status_sel_cmd(4):08x});
+        repeat (2) @(posedge clk);
+        if ({{stat1, stat0}} !== 2'b01) begin
+            $display("FAIL: expected err_any=01, got %b", {{stat1, stat0}});
+            $finish;
+        end
+        // Clear sticky errors via err_clear=1 and confirm they return to 00!
+        send_cmd(32'h{a.status_sel_cmd(5, err_clear=True):08x});
+        repeat (2) @(posedge clk);
+        if ({{stat1, stat0}} !== 2'b00) begin
+            $display("FAIL: err_clear did not clear sticky flags, got %b", {{stat1, stat0}});
+            $finish;
+        end
+        $display("PASS: Sticky hardware telemetry (tx_underrun=1, rx_overrun=1, err_any=1, err_clear->0) verified");
+        $finish;
+    end
+"""
+    return run_sv_test("sticky_telemetry", body)
+
+
+def test_usb_fs_unlocked_60mhz_ppm() -> Tuple[bool, str]:
+    """Stress-test 12.000 Mbps USB FS @ 60 MHz across +-2500 ppm x 11 start phases with 2-FF syncs ON!"""
+    payload = bytes([0xFF, 0x3C, 0xA5, 0xFF])
+    crc = crc16_usb(payload)
+    frame = bytes([0xC3]) + payload + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
+    syms = encode_usb_nrzi_symbols(frame, full_speed=True)
+    p = proto.usb_nrzi_rx(bit_clks=5, full_speed=True, lane=0, sync_bypass=False)  # 2-FF syncs ON!
+    sym_sv = "\n".join(f"        usb_syms[{i}] = 2'd{s};" for i, s in enumerate(syms))
+    exp_sv = "\n".join(f"        exp_b[{i}] = 8'h{b:02x};" for i, b in enumerate(frame))
+
+    sv = f"""
+`timescale 1ps/1ps
+module tb;
+    reg clk = 0;
+    reg rst_n = 0;
+    reg ena = 1;
+    reg [7:0] ui_in = 0;
+    wire [7:0] uo_out;
+    reg [7:0] ext_drv = 8'h01;
+    reg [7:0] ext_oe  = 8'h03;
+    wire [7:0] uio_out, uio_oe;
+    wire [7:0] uio_in = (uio_oe & uio_out) | (~uio_oe & ext_oe & ext_drv);
+
+    always #8333 clk = ~clk; // 60.002 MHz!
+
+    tt_um_joshua_wireforge dut (
+        .ui_in(ui_in), .uo_out(uo_out),
+        .uio_in(uio_in), .uio_out(uio_out), .uio_oe(uio_oe),
+        .ena(ena), .clk(clk), .rst_n(rst_n)
+    );
+
+    task automatic send_cmd(input [31:0] w);
+        integer k;
+        begin
+            for (k = 7; k >= 0; k = k - 1) begin
+                @(negedge clk); ui_in = {{2'b01, 2'b01, w[k*4 +: 4]}};
+            end
+            @(negedge clk); ui_in = 8'b0110_0000;
+            @(negedge clk); ui_in = 8'd0;
+        end
+    endtask
+
+    task automatic host_pop_byte(output [7:0] b);
+        integer g;
+        begin
+            g = 0; @(negedge clk); ui_in = 8'b0010_0000;
+            @(posedge clk); while (!uo_out[5] && g < 20000) begin @(posedge clk); g = g + 1; end
+            b[7:4] = uo_out[3:0];
+            @(posedge clk); while (!uo_out[5] && g < 20000) begin @(posedge clk); g = g + 1; end
+            b[3:0] = uo_out[3:0];
+            @(negedge clk); ui_in = 8'd0;
+        end
+    endtask
+
+    reg [1:0] usb_syms [0:{len(syms)-1}];
+    reg [7:0] exp_b    [0:{len(frame)-1}];
+    integer ppm_idx, ph, i, s_i, passed = 0, total = 0;
+    integer bit_ps;
+    reg [7:0] got;
+
+    initial begin
+{sym_sv}
+{exp_sv}
+        for (ppm_idx = 0; ppm_idx < 3; ppm_idx = ppm_idx + 1) begin
+            // -2500 ppm (83542 ps), 0 ppm (83333 ps), +2500 ppm (83125 ps)
+            bit_ps = (ppm_idx == 0) ? 83542 : (ppm_idx == 1) ? 83333 : 83125;
+            for (ph = 0; ph < 11; ph = ph + 1) begin
+                total = total + 1;
+                rst_n = 0; ui_in = 0; ext_drv = 8'h01;
+                repeat (4) @(posedge clk);
+                rst_n = 1;
+                repeat (3) @(posedge clk);
+                {sv_cmd_lines(p.to_commands() + [a.status_sel_cmd(1)])}
+                send_cmd(32'h{a.global_ctrl_cmd(pec0_run=True, ring_mode=a.RING_UNIFIED_128, ring_flush=True):08x});
+                repeat (6) @(posedge clk);
+                #(ph * 1515); // sweep full 16.666 ns clock phase in 11 fractional steps!
+                for (s_i = 0; s_i < {len(syms)}; s_i = s_i + 1) begin
+                    ext_drv[1:0] = usb_syms[s_i];
+                    #(bit_ps);
+                end
+                ext_drv[1:0] = 2'b01;
+                repeat (25) @(posedge clk);
+                if (uo_out[6] !== 1'b1) begin
+                    $display("FAIL: USB FS ppm_idx=%0d ph=%0d crc_ok=0", ppm_idx, ph);
+                    $finish;
+                end
+                for (i = 0; i < {len(frame)}; i = i + 1) begin
+                    host_pop_byte(got);
+                    if (got !== exp_b[i]) begin
+                        $display("FAIL: USB FS ppm_idx=%0d ph=%0d byte[%0d]=%02x exp=%02x", ppm_idx, ph, i, got, exp_b[i]);
+                        $finish;
+                    end
+                end
+                passed = passed + 1;
+            end
+        end
+        $display("PASS: Unlocked 12.000 Mbps USB FS @ 60 MHz (+-2500 ppm, 2-FF syncs ON): %0d/%0d bit-exact!", passed, total);
+        $finish;
+    end
+endmodule
+"""
+    with tempfile.TemporaryDirectory(prefix="wf_usb_ppm_") as td:
+        tb_p, vvp_p = Path(td) / "tb.sv", Path(td) / "sim.vvp"
+        tb_p.write_text(sv)
+        c = subprocess.run([IVERILOG, "-g2012", "-s", "tb", "-o", str(vvp_p), *RTL_FILES, str(tb_p)], capture_output=True, text=True)
+        if c.returncode != 0:
+            return False, c.stderr
+        r = subprocess.run([VVP, str(vvp_p)], capture_output=True, text=True, timeout=45)
+        out = (r.stdout + r.stderr).strip()
+        return ("PASS:" in out and "FAIL:" not in out), out
+
+
+def test_can_iso11898_tx() -> Tuple[bool, str]:
+    """Verify ISO 11898 CAN 2.0A bit stuffing (K=5 same-bit, stuffed bit counts as run=1) + 15-bit CRC-15."""
+    payloads = [
+        [0xFF, 0x00, 0xFF, 0x00],
+        [0xAA, 0x55, 0x00, 0xFF],
+        [0x00, 0x00, 0xFF, 0xFF],
+    ]
+    for idx, pay in enumerate(payloads):
+        raw_bits: List[int] = []
+        for b in pay:
+            for k in range(7, -1, -1):
+                raw_bits.append((b >> k) & 1)
+        c15 = crc15_can(raw_bits)
+        for k in range(14, -1, -1):
+            raw_bits.append((c15 >> k) & 1)
+
+        # Independent ISO 11898 bit stuffer (counts stuffed bit as run=1 of new polarity!)
+        exp_wire: List[int] = []
+        prev = 0  # matches initial prev_tx_bit=0 on PEC start
+        run = 0
+        for bit in raw_bits:
+            if run == 5:
+                stf = 1 - prev
+                exp_wire.append(stf)
+                prev = stf
+                run = 1
+            exp_wire.append(bit)
+            if bit == prev:
+                run += 1
+            else:
+                prev = bit
+                run = 1
+
+        p = proto.can_tx_frame(bit_clks=10, nbytes=4, lane=0)
+        pushes = "\n".join(f"        host_push_byte(8'h{b:02x});" for b in pay)
+        exp_sv = "\n".join(f"        exp_wire[{i}] = 1'b{b};" for i, b in enumerate(exp_wire))
+        body = f"""
+    reg exp_wire [0:{len(exp_wire)-1}];
+    reg got_wire [0:{len(exp_wire)-1}];
+    integer i, run_len = 0, max_run = 0, prev_b = -1;
+    initial begin
+{exp_sv}
+        do_reset();
+        pullup_mask = 8'h01;
+        {sv_cmd_lines(p.to_commands() + [a.status_sel_cmd(0)])}
+{pushes}
+        send_cmd(32'h{a.global_ctrl_cmd(pec0_run=True, ring_mode=a.RING_UNIFIED_128):08x});
+        // Wait for exact frame start (5 setup cycles: CRC_RESET, SET_RSTATE, SET_X, RING_PULL, OUT)
+        repeat (5) @(posedge clk);
+        for (i = 0; i < {len(exp_wire)}; i = i + 1) begin
+            repeat (5) @(posedge clk); // sample mid-bit!
+            got_wire[i] = uio_out[0];
+            if (got_wire[i] === prev_b) run_len = run_len + 1;
+            else begin prev_b = got_wire[i]; run_len = 1; end
+            if (run_len > max_run) max_run = run_len;
+            repeat (5) @(posedge clk);
+        end
+        if (max_run > 5) begin
+            $display("FAIL: CAN payload {idx} violated ISO 11898 max_run=%0d > 5", max_run);
+            $finish;
+        end
+        for (i = 0; i < {len(exp_wire)}; i = i + 1) begin
+            if (got_wire[i] !== exp_wire[i]) begin
+                $display("FAIL: CAN payload {idx} bit[%0d] got %0d exp %0d", i, got_wire[i], exp_wire[i]);
+                $finish;
+            end
+        end
+        $display("PASS: CAN payload {idx} ({len(exp_wire)} stuffed bits, max_run=%0d, CRC15=0x%04x)", max_run, 16'h{c15:04x});
+        $finish;
+    end
+"""
+        ok, out = run_sv_test(f"can_{idx}", body)
+        if not ok:
+            return False, f"CAN payload {idx} failed: {out}"
+    return True, f"PASS: ISO 11898 CAN 2.0A bit-stuffing (max_run<=5) + 15-bit CRC-15 exact on 3/3 adversarial payloads"
+
+
+def test_ring_12mode_constrained_random() -> Tuple[bool, str]:
+    """Constrained-random stress test of wf_ring_fabric FWFT prefetch + skid across ALL 12 mode combinations."""
+    sv = """
+`timescale 1ns/1ps
+module tb;
+    reg clk = 0, rst = 1;
+    reg [1:0] ring_mode = 0, l0_mode = 0, l1_mode = 0;
+    reg host_lane_sel = 0;
+    reg [3:0] htx_nib = 0;
+    reg htx_val = 0, hrx_rdy = 0;
+    wire htx_rdy, hrx_val;
+    wire [3:0] hrx_nib;
+    wire [7:0] p0_tx_d, p1_tx_d, ra_occ;
+    wire [6:0] rb_occ;
+    wire p0_tx_v, p1_tx_v, p0_rx_r, p1_rx_r;
+    reg p0_tx_pop = 0, p1_tx_pop = 0, p0_rx_push = 0, p1_rx_push = 0;
+    reg [7:0] p0_rx_d = 0, p1_rx_d = 0;
+
+    always #5 clk = ~clk;
+
+    wf_ring_fabric dut (
+        .clk(clk), .rst(rst), .ring_mode(ring_mode), .host_lane_sel(host_lane_sel),
+        .lane0_slot_mode(l0_mode), .lane1_slot_mode(l1_mode),
+        .host_tx_nibble(htx_nib), .host_tx_valid(htx_val), .host_tx_ready(htx_rdy),
+        .host_rx_nibble(hrx_nib), .host_rx_valid(hrx_val), .host_rx_ready(hrx_rdy),
+        .cfg_push_en(1'b0), .cfg_push_lane(1'b0), .cfg_push_byte(8'd0),
+        .pec0_tx_data(p0_tx_d), .pec0_tx_valid(p0_tx_v), .pec0_tx_pop(p0_tx_pop),
+        .pec0_rx_data(p0_rx_d), .pec0_rx_push(p0_rx_push), .pec0_rx_ready(p0_rx_r),
+        .pec1_tx_data(p1_tx_d), .pec1_tx_valid(p1_tx_v), .pec1_tx_pop(p1_tx_pop),
+        .pec1_rx_data(p1_rx_d), .pec1_rx_push(p1_rx_push), .pec1_rx_ready(p1_rx_r),
+        .ring_a_occ(ra_occ), .ring_b_occ(rb_occ)
+    );
+
+    // Golden queues (mod 512)
+    reg [7:0] qa_tx [0:511], qa_rx [0:511], qb_tx [0:511], qb_rx [0:511];
+    integer qa_tx_w, qa_tx_r, qa_rx_w, qa_rx_r;
+    integer qb_tx_w, qb_tx_r, qb_rx_w, qb_rx_r;
+    reg [7:0] h_tx_cur, h_rx_acc;
+    reg h_tx_half, h_rx_half;
+    integer seed = 32'h1357_2468;
+    integer rm, sm, cyc, total_bytes = 0, skid_hits = 0;
+
+    function [31:0] rnd;
+        input integer s;
+        begin
+            rnd = s * 1103515245 + 12345;
+        end
+    endfunction
+
+    initial begin
+        for (rm = 0; rm < 4; rm = rm + 1) begin
+            for (sm = 0; sm < 3; sm = sm + 1) begin
+                ring_mode = rm[1:0];
+                l0_mode   = sm[1:0];
+                l1_mode   = sm[1:0];
+                host_lane_sel = (rm == 1) ? sm[0] : 1'b0;
+                rst = 1; htx_val = 0; hrx_rdy = 0; p0_tx_pop = 0; p1_tx_pop = 0; p0_rx_push = 0; p1_rx_push = 0;
+                qa_tx_w = 0; qa_tx_r = 0; qa_rx_w = 0; qa_rx_r = 0;
+                qb_tx_w = 0; qb_tx_r = 0; qb_rx_w = 0; qb_rx_r = 0;
+                h_tx_half = 0; h_rx_half = 0; h_tx_cur = 8'hA1;
+                repeat (3) @(posedge clk);
+                rst = 0;
+
+                for (cyc = 0; cyc < 350; cyc = cyc + 1) begin
+                    @(negedge clk);
+                    seed = rnd(seed);
+                    // Randomly drive legal host & PEC traffic simultaneously to force bank collisions + skid!
+                    htx_val = (rm <= 1 && sm != 2) ? seed[16] : 1'b0;
+                    htx_nib = h_tx_half ? h_tx_cur[3:0] : h_tx_cur[7:4];
+                    hrx_rdy = (rm <= 1 && sm != 1) ? seed[17] : 1'b0;
+
+                    p0_tx_pop  = p0_tx_v && seed[18];
+                    p1_tx_pop  = p1_tx_v && seed[19];
+                    p0_rx_push = p0_rx_r && seed[20];
+                    p1_rx_push = p1_rx_r && seed[21];
+                    p0_rx_d    = seed[7:0] ^ cyc[7:0];
+                    p1_rx_d    = seed[15:8] ^ ~cyc[7:0];
+
+                    #1; // Check FWFT outputs BEFORE posedge!
+                    if (p0_tx_pop) begin
+                        if (rm == 3) begin
+                            if (p0_tx_d !== qb_tx[qb_tx_r & 511]) begin $display("FAIL: rm=%0d sm=%0d p0_tx got %02x exp %02x", rm, sm, p0_tx_d, qb_tx[qb_tx_r & 511]); $finish; end
+                            qb_tx_r = qb_tx_r + 1; total_bytes = total_bytes + 1;
+                        end else begin
+                            if (p0_tx_d !== qa_tx[qa_tx_r & 511]) begin $display("FAIL: rm=%0d sm=%0d p0_tx got %02x exp %02x", rm, sm, p0_tx_d, qa_tx[qa_tx_r & 511]); $finish; end
+                            qa_tx_r = qa_tx_r + 1; total_bytes = total_bytes + 1;
+                        end
+                    end
+                    if (p1_tx_pop) begin
+                        if (rm >= 2) begin
+                            if (p1_tx_d !== qa_tx[qa_tx_r & 511]) begin $display("FAIL: rm=%0d sm=%0d p1_tx got %02x exp %02x", rm, sm, p1_tx_d, qa_tx[qa_tx_r & 511]); $finish; end
+                            qa_tx_r = qa_tx_r + 1; total_bytes = total_bytes + 1;
+                        end else begin
+                            if (p1_tx_d !== qb_tx[qb_tx_r & 511]) begin $display("FAIL: rm=%0d sm=%0d p1_tx got %02x exp %02x", rm, sm, p1_tx_d, qb_tx[qb_tx_r & 511]); $finish; end
+                            qb_tx_r = qb_tx_r + 1; total_bytes = total_bytes + 1;
+                        end
+                    end
+                    if (hrx_rdy && hrx_val) begin
+                        if (!h_rx_half) begin
+                            h_rx_acc[7:4] = hrx_nib;
+                            h_rx_half = 1;
+                        end else begin
+                            h_rx_acc[3:0] = hrx_nib;
+                            h_rx_half = 0;
+                            if (rm == 1 && host_lane_sel) begin
+                                if (h_rx_acc !== qb_rx[qb_rx_r & 511]) begin $display("FAIL: rm=%0d sm=%0d hrx_b got %02x exp %02x", rm, sm, h_rx_acc, qb_rx[qb_rx_r & 511]); $finish; end
+                                qb_rx_r = qb_rx_r + 1; total_bytes = total_bytes + 1;
+                            end else begin
+                                if (h_rx_acc !== qa_rx[qa_rx_r & 511]) begin $display("FAIL: rm=%0d sm=%0d hrx_a got %02x exp %02x", rm, sm, h_rx_acc, qa_rx[qa_rx_r & 511]); $finish; end
+                                qa_rx_r = qa_rx_r + 1; total_bytes = total_bytes + 1;
+                            end
+                        end
+                    end
+                    if (htx_val && htx_rdy) begin
+                        if (!h_tx_half) h_tx_half = 1;
+                        else begin
+                            h_tx_half = 0;
+                            if (rm == 1 && host_lane_sel) begin qb_tx[qb_tx_w & 511] = h_tx_cur; qb_tx_w = qb_tx_w + 1; end
+                            else                           begin qa_tx[qa_tx_w & 511] = h_tx_cur; qa_tx_w = qa_tx_w + 1; end
+                            h_tx_cur = h_tx_cur + 8'h3D;
+                        end
+                    end
+                    if (p0_rx_push) begin
+                        if (rm >= 2) begin qa_tx[qa_tx_w & 511] = p0_rx_d; qa_tx_w = qa_tx_w + 1; end
+                        else         begin qa_rx[qa_rx_w & 511] = p0_rx_d; qa_rx_w = qa_rx_w + 1; end
+                    end
+                    if (p1_rx_push) begin
+                        if (rm == 3) begin qb_tx[qb_tx_w & 511] = p1_rx_d; qb_tx_w = qb_tx_w + 1; end
+                        else         begin qb_rx[qb_rx_w & 511] = p1_rx_d; qb_rx_w = qb_rx_w + 1; end
+                    end
+                    @(posedge clk);
+                    if (dut.skid_valid) skid_hits = skid_hits + 1;
+                end
+            end
+        end
+        $display("PASS: 12-mode constrained-random ring stress verified %0d bytes bit-exact (skid_hits=%0d)!", total_bytes, skid_hits);
+        $finish;
+    end
+endmodule
+"""
+    with tempfile.TemporaryDirectory(prefix="wf_ring_rand_") as td:
+        tb_p, vvp_p = Path(td) / "tb.sv", Path(td) / "sim.vvp"
+        tb_p.write_text(sv)
+        c = subprocess.run([IVERILOG, "-g2012", "-s", "tb", "-o", str(vvp_p), str(ROOT / "src" / "wf_ring_fabric.v"), str(tb_p)], capture_output=True, text=True)
+        if c.returncode != 0:
+            return False, c.stderr
+        r = subprocess.run([VVP, str(vvp_p)], capture_output=True, text=True, timeout=30)
+        out = (r.stdout + r.stderr).strip()
+        return ("PASS:" in out and "FAIL:" not in out), out
+
+
 def main() -> int:
     tests = [
         ("SPI Modes 0-3 (50 MHz SCLK)", test_spi_all_modes),
+        ("SPI DUPLEX +1-clk Sample Delay (30 MHz + 20 ns RT)", test_spi_dup_delay_high_latency),
         ("4-Bit Quad-SPI (25.0 MB/s)", test_qspi_25mbps),
         ("Concurrent UART TX + RX (10 Mbaud)", test_uart_tx_and_rx),
         ("I2C Open-Drain + Clock Stretching", test_i2c_clock_stretch),
         ("Concurrent USB FS + 10BASE-T ETH + Neg CRC", test_ethernet_and_usb_concurrent),
+        ("Unlocked 12.000 Mbps USB FS @ 60 MHz (+-2500 ppm, 2-FF Sync)", test_usb_fs_unlocked_60mhz_ppm),
+        ("ISO 11898 CAN 2.0A Bit-Stuffing + CRC-15", test_can_iso11898_tx),
         ("Zero-Copy Hardware Bridge (UART->SPI)", test_zero_copy_bridge),
         ("Stateful Quadrature @ 100M pairs/s", test_quadrature_100m),
         ("Multi-Mode Trigger + Hard-Stop Safety", test_trigger_and_hard_stop),
+        ("Slow-Host RP2350 Multi-Cycle Async Strobe Mode", test_slow_host_rp2350_mode),
+        ("Sticky Hardware Telemetry & Error Clear", test_sticky_telemetry_flags),
+        ("12-Mode Constrained-Random FWFT Ring + Skid Stress", test_ring_12mode_constrained_random),
         ("Post-Freeze Unseen Protocol (SAE SENT)", test_sent_post_freeze),
     ]
     results = []

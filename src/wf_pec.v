@@ -2,13 +2,15 @@
 // WireForge Protocol Execution Core (PEC)
 //
 // A unified, deterministic 1-cycle-per-instruction programmable I/O engine with:
-//   - 48 x 20-bit instruction RAM (with inline 2-bit side-set & 3-bit delay)
+//   - 48 x 20-bit instruction RAM with zero-latency instruction prefetch (ir <= imem[next_pc])
 //   - 16 x 12-bit Direct Reflex Table (1-cycle stateful wire reaction at full f_clk)
 //   - OSR/ISR auto-shift connected directly to the 4-bank Ownership-Transfer Ring
-//   - Zero-bubble DUPLEX opcode (1/2/4-bit simultaneous TX+RX at f_clk/2)
+//   - Zero-bubble DUPLEX opcode (1/2/4-bit simultaneous TX+RX at f_clk/2) + optional
+//     1-cycle pipelined MISO capture (cfg_dup_delay) for >25 ns real-board round-trip budget
 //   - Programmable 32-bit CRC/LFSR engine (CRC-5/8/15/16/32, LSB or MSB first)
 //   - Programmable bit-stuffer / unstuffer (USB K=6, CAN K=5, custom K=1..7)
 //   - Edge-realigned Digital Clock & Data Recovery (CDR) phase accumulator
+//   - Sticky hardware error telemetry (stuff_err, reflex_err, rx_overrun, tx_underrun)
 //   - Zero hardcoded protocol state machines.
 module wf_pec #(
     parameter WIDE_PINS = 1  // 1 for 8-pin capable (PEC0), 0 for 4-pin (PEC1)
@@ -16,6 +18,7 @@ module wf_pec #(
     input  wire        clk,
     input  wire        rst,          // global hard reset
     input  wire        run,          // 1 = executing, 0 = stopped (retains config!)
+    input  wire        err_clear,    // 1-cycle pulse to clear sticky error flags
 
     // Configuration writes (accepted only when !run)
     input  wire        we_imem,
@@ -45,16 +48,30 @@ module wf_pec #(
     input  wire [3:0]  peer_evt_in,
     output reg  [3:0]  peer_evt_out,
 
-    // Status outputs
+    // Status & sticky telemetry outputs
     output reg         done,
     output wire        crc_ok_out,
-    output wire [1:0]  slot_mode_out
+    output wire [1:0]  slot_mode_out,
+    output wire        stuff_err_out,
+    output wire        reflex_err_out,
+    output wire        rx_overrun_out,
+    output wire        tx_underrun_out
 );
     // -------------------------------------------------------------------------
-    // Config Storage (retained across run=0 stops!)
+    // Config Storage (retained across run=0 stops; isolated from rst fanout!)
     // -------------------------------------------------------------------------
     reg [19:0] imem   [0:47];
     reg [11:0] reflex [0:15];
+
+    wire imem_we_eff   = !rst && !run && we_imem && (w_imem_addr < 6'd48);
+    wire reflex_we_eff = !rst && !run && we_reflex;
+
+    always @(posedge clk) begin
+        if (imem_we_eff)
+            imem[w_imem_addr] <= w_imem_data;
+        if (reflex_we_eff)
+            reflex[w_reflex_addr] <= w_reflex_data;
+    end
 
     // Config registers
     reg [11:0] cfg_cdr_period;   // reg 0 [11:0]
@@ -69,6 +86,7 @@ module wf_pec #(
     reg [1:0]  cfg_slot_mode;    // reg 5 [9:8]: 0=DUPLEX, 1=TX_ONLY, 2=RX_ONLY
     reg        cfg_sync_bypass;  // reg 5 [10]: 1=bypass 2-FF pin input sync (synchronous peers)
     reg        cfg_stuff_pol;    // reg 5 [11]: 1=count consecutive 1s (USB), 0=count same-bit runs (CAN)
+    reg        cfg_dup_delay;    // reg 5 [12]: 1=delay DUPLEX SAMPLE capture by +1 clk for pad/PCB RT
     reg [2:0]  cfg_side_pin;     // reg 6 [2:0]: pin index driven by inline side-set
     reg [2:0]  cfg_tx_pin;       // reg 6 [5:3]: default 1-bit DUPLEX TX pin (e.g. 1=MOSI)
     reg [2:0]  cfg_rx_pin;       // reg 6 [8:6]: default 1-bit DUPLEX RX pin (e.g. 2=MISO)
@@ -88,20 +106,21 @@ module wf_pec #(
     reg [7:0] pin_sync;
     reg [7:0] pin_prev;
 
-    wire [7:0] pins = cfg_sync_bypass ? pin_raw_in : pin_sync;
+    wire [7:0] pins     = cfg_sync_bypass ? pin_raw_in : pin_sync;
     wire [7:0] pin_rise =  pins & ~pin_prev;
     wire [7:0] pin_fall = ~pins &  pin_prev;
     wire [7:0] pin_chg  =  pins ^  pin_prev;
 
     // -------------------------------------------------------------------------
-    // Execution State
+    // Execution State + Zero-Latency Instruction Prefetch Register (ir)
     // -------------------------------------------------------------------------
     reg [5:0]  pc;
+    reg [19:0] ir;          // pre-fetched imem[pc] (cuts 48x20 mux off decode/ALU/CRC path!)
     reg [10:0] delay_cnt;
     reg [7:0]  osr;
-    reg [3:0]  osr_cnt;    // remaining bits in OSR (0..8)
+    reg [3:0]  osr_cnt;     // remaining bits in OSR (0..8)
     reg [7:0]  isr;
-    reg [3:0]  isr_cnt;    // accumulated bits in ISR (0..8)
+    reg [3:0]  isr_cnt;     // accumulated bits in ISR (0..8)
     reg [7:0]  x_reg;
     reg [7:0]  y_reg;
     reg [1:0]  rstate;
@@ -112,34 +131,45 @@ module wf_pec #(
     reg        crc_ok;
     reg        reflex_err;
     reg        stuff_err;
+    reg        rx_overrun;
+    reg        tx_underrun;
     reg        match_flag;
     reg [11:0] cdr_cnt;
     reg        nrzi_level;
 
-    assign crc_ok_out = crc_ok;
+    // Pipelined DUPLEX +1-cycle MISO sample state (used when cfg_dup_delay=1)
+    reg        dup_pend_valid;
+    reg [1:0]  dup_pend_width;
+    reg        dup_pend_crc;
+    reg        was_running;     // prevents unprogrammed GL-sim cores from loading X from imem[0]
+
+    assign crc_ok_out      = crc_ok;
+    assign stuff_err_out   = stuff_err;
+    assign reflex_err_out  = reflex_err;
+    assign rx_overrun_out  = rx_overrun;
+    assign tx_underrun_out = tx_underrun;
 
     // -------------------------------------------------------------------------
     // Digital CDR Phase Accumulator (Edge-Realigned Bit Timer)
     // -------------------------------------------------------------------------
-    wire cdr_edge = cfg_cdr_edge_en && pin_chg[cfg_cdr_pin];
-    wire cdr_wrap = (cfg_cdr_period != 12'd0) && (cdr_cnt >= (cfg_cdr_period - 12'd1));
+    wire cdr_edge     = cfg_cdr_edge_en && pin_chg[cfg_cdr_pin];
+    wire cdr_wrap     = (cfg_cdr_period != 12'd0) && (cdr_cnt >= (cfg_cdr_period - 12'd1));
     wire cdr_mid_tick = (cdr_cnt == {1'b0, cfg_cdr_period[11:1]});
     wire cdr_end_tick = cdr_wrap;
 
     // -------------------------------------------------------------------------
-    // Instruction Decode + Parallel Direct Reflex Lookup
+    // Instruction Decode (from registered ir!) + Parallel Direct Reflex Lookup
     // -------------------------------------------------------------------------
-    wire [19:0] instr    = (pc < 6'd48) ? imem[pc] : 20'hF0000;
-    wire [3:0]  op       = instr[19:16];
-    wire        side_en  = instr[15];
-    wire        side_val = instr[14];
-    wire [2:0]  idelay   = instr[13:11];
-    wire [10:0] imm      = instr[10:0];
+    wire [3:0]  op       = ir[19:16];
+    wire        side_en  = ir[15];
+    wire        side_val = ir[14];
+    wire [2:0]  idelay   = ir[13:11];
+    wire [10:0] imm      = ir[10:0];
 
-    // Reflex lookup runs in parallel with instruction decode (0 extra delay!)
-    wire [2:0]  rfx_base = imm[2:0];
-    wire [1:0]  rfx_sym  = {pins[(rfx_base + 3'd1) & 3'd7], pins[rfx_base]};
-    wire [11:0] rfx_word = reflex[{rstate, rfx_sym}];
+    wire [2:0]  rfx_base   = imm[2:0];
+    wire [2:0]  rfx_basep1 = rfx_base + 3'd1;
+    wire [1:0]  rfx_sym    = {pins[rfx_basep1], pins[rfx_base]};
+    wire [11:0] rfx_word   = reflex[{rstate, rfx_sym}];
     wire [1:0]  rfx_nstate = rfx_word[1:0];
     wire        rfx_emit   = rfx_word[2];
     wire        rfx_bit    = rfx_word[3];
@@ -149,6 +179,8 @@ module wf_pec #(
     wire        rfx_oe     = rfx_word[8];
     wire        rfx_exit   = rfx_word[9];
     wire        rfx_rst1   = rfx_word[10];
+
+    wire _unused_ok = &{1'b0, rfx_word[11]};
 
     // -------------------------------------------------------------------------
     // Programmable 1-Bit CRC/LFSR Step Function (CRC-5/8/15/16/32, LSB or MSB)
@@ -163,11 +195,11 @@ module wf_pec #(
         reg [31:0]   mask;
         begin
             case (w)
-                3'd0: mask = 32'h0000_001F; // CRC-5 (USB token)
-                3'd1: mask = 32'h0000_00FF; // CRC-8 (SMBus/1-Wire)
-                3'd2: mask = 32'h0000_7FFF; // CRC-15 (CAN)
-                3'd3: mask = 32'h0000_FFFF; // CRC-16 (USB data / CCITT)
-                default: mask = 32'hFFFF_FFFF; // CRC-32 (Ethernet)
+                3'd0: mask = 32'h0000_001F;
+                3'd1: mask = 32'h0000_00FF;
+                3'd2: mask = 32'h0000_7FFF;
+                3'd3: mask = 32'h0000_FFFF;
+                default: mask = 32'hFFFF_FFFF;
             endcase
             if (lsb_first) begin
                 fb = cur[0] ^ b;
@@ -242,96 +274,140 @@ module wf_pec #(
         endcase
     end
 
-    // DUPLEX stall check
-    wire dup_need_pull   = (op == 4'd4) && !imm[10] && (osr_cnt == 4'd0);
-    wire dup_ext_wait    = (op == 4'd4) && imm[5] && !(imm[4] ? pin_rise[cfg_side_pin] : pin_fall[cfg_side_pin]);
-    wire dup_stalled     = dup_ext_wait || (dup_need_pull && !ring_tx_valid);
+    // Stall checks
+    wire dup_need_pull = (op == 4'd4) && !imm[10] && (osr_cnt == 4'd0);
+    wire dup_ext_wait  = (op == 4'd4) && imm[5] && !(imm[4] ? pin_rise[cfg_side_pin] : pin_fall[cfg_side_pin]);
+    wire dup_stalled   = dup_ext_wait || (dup_need_pull && !ring_tx_valid);
 
-    // OUT / RING stall checks (do NOT pull a new byte when emitting a bit-stuffed override!)
-    wire out_need_pull   = (op == 4'd2) && imm[2] && (osr_cnt == 4'd0) && !(imm[0] && stuff_hit);
-    wire out_stalled     = out_need_pull && !ring_tx_valid;
-    wire ring_stalled    = (op == 4'd5) && (((imm[2:0] == 3'd0) && !ring_tx_valid) ||
-                                            ((imm[2:0] == 3'd2) && !ring_rx_ready));
-    wire wait_stalled    = (op == 4'd1) && !wait_met;
-    wire rfx_wait_cdr    = (op == 4'd8) && imm[10] && !cdr_mid_tick;
+    wire out_need_pull = (op == 4'd2) && imm[2] && (osr_cnt == 4'd0) && !(imm[0] && stuff_hit);
+    wire out_stalled   = out_need_pull && !ring_tx_valid;
+    wire ring_stalled  = (op == 4'd5) && (((imm[2:0] == 3'd0) && !ring_tx_valid) ||
+                                          ((imm[2:0] == 3'd2) && !ring_rx_ready));
+    wire wait_stalled  = (op == 4'd1) && !wait_met;
+    wire rfx_wait_cdr  = (op == 4'd8) && imm[10] && !cdr_mid_tick;
 
-    wire stalled = wait_stalled || dup_stalled || out_stalled || ring_stalled;
+    wire stalled  = wait_stalled || dup_stalled || out_stalled || ring_stalled;
     wire can_exec = run && !done && (delay_cnt == 11'd0) && !stalled;
 
-    // Combinational ring handshake outputs (registered timing-clean triggers)
+    // -------------------------------------------------------------------------
+    // Combinational Datapath Helpers (clean wires — 0 BLKSEQ warnings, fast sim!)
+    // -------------------------------------------------------------------------
+    wire       out_auto_load   = imm[2] && (osr_cnt == 4'd0);
+    wire [7:0] out_cur_osr     = out_auto_load ? ring_tx_data : osr;
+    wire [3:0] out_cur_osr_cnt = out_auto_load ? 4'd8         : osr_cnt;
+    wire       out_tx_bit      = (imm[0] && stuff_hit)
+                                 ? (cfg_stuff_pol ? 1'b0 : ~prev_tx_bit)
+                                 : (cfg_shift_lsb ? out_cur_osr[0] : out_cur_osr[7]);
+    wire [3:0] out_tx_nib      = cfg_shift_lsb ? out_cur_osr[3:0] : out_cur_osr[7:4];
+
+    wire [7:0] dup_cur_osr     = (osr_cnt == 4'd0) ? ring_tx_data : osr;
+    wire [3:0] dup_cur_osr_cnt = (osr_cnt == 4'd0) ? 4'd8         : osr_cnt;
+    wire       dup_tx_bit      = cfg_shift_lsb ? dup_cur_osr[0]   : dup_cur_osr[7];
+    wire [3:0] dup_tx_nib      = cfg_shift_lsb ? dup_cur_osr[3:0] : dup_cur_osr[7:4];
+
+    wire in_rx_bit =
+        (imm[10:8] == 3'd0) ? pins[imm[5:3]] :
+        (imm[10:8] == 3'd1) ? x_reg[0] :
+        (imm[10:8] == 3'd2) ? y_reg[0] :
+        (imm[10:8] == 3'd3) ? 1'b0 :
+        (imm[10:8] == 3'd4) ? 1'b1 : pins[0];
+    wire in_do_skip = imm[0] && stuff_hit;
+
+    wire [7:0] in_wide_val =
+        (imm[10:8] == 3'd1) ? x_reg :
+        (imm[10:8] == 3'd2) ? y_reg :
+        (imm[10:8] == 3'd6) ? crc_reg[7:0] :
+        (imm[10:8] == 3'd7) ? {crc_ok, reflex_err, stuff_err, match_flag, rstate, rx_overrun, tx_underrun} :
+                              pins;
+    wire [7:0] in_next_isr =
+        (imm[7:6] == 2'd0) ? (cfg_shift_lsb ? {in_rx_bit, isr[7:1]}  : {isr[6:0], in_rx_bit}) :
+        (imm[7:6] == 2'd1) ? (cfg_shift_lsb ? {pins[2:1], isr[7:2]}  : {isr[5:0], pins[2:1]}) :
+        (imm[7:6] == 2'd2) ? (cfg_shift_lsb ? {pins[3:0], isr[7:4]}  : {isr[3:0], pins[3:0]}) :
+                             in_wide_val;
+    wire [3:0] in_next_isr_cnt =
+        (imm[7:6] == 2'd0) ? (isr_cnt + 4'd1) :
+        (imm[7:6] == 2'd1) ? (isr_cnt + 4'd2) :
+        (imm[7:6] == 2'd2) ? (isr_cnt + 4'd4) : 4'd8;
+
+    // Shared DUPLEX sample datapath (used by immediate SAMPLE or pipelined dup_pend_valid)
+    wire       dup_samp_en    = (run && dup_pend_valid) || (can_exec && (op == 4'd4) && imm[10] && !cfg_dup_delay);
+    wire [1:0] dup_samp_width = dup_pend_valid ? dup_pend_width : imm[9:8];
+    wire       dup_samp_rxbit = pins[cfg_rx_pin];
+    wire [3:0] dup_samp_rxnib = {pins[6], pins[5], pins[2], pins[1]};
+    wire [7:0] dup_samp_next_isr =
+        (dup_samp_width == 2'd0) ? (cfg_shift_lsb ? {dup_samp_rxbit, isr[7:1]} : {isr[6:0], dup_samp_rxbit}) :
+        (dup_samp_width == 2'd1) ? (cfg_shift_lsb ? {pins[2:1],      isr[7:2]} : {isr[5:0], pins[2:1]}) :
+                                   (cfg_shift_lsb ? {dup_samp_rxnib, isr[7:4]} : {isr[3:0], dup_samp_rxnib});
+    wire [3:0] dup_samp_next_cnt =
+        (dup_samp_width == 2'd0) ? (isr_cnt + 4'd1) :
+        (dup_samp_width == 2'd1) ? (isr_cnt + 4'd2) : (isr_cnt + 4'd4);
+
+    // REFLEX next_isr & exit evaluation
+    wire       rfx_do_skip      = imm[7] && stuff_hit;
+    wire       rfx_emit_eff     = rfx_emit && !rfx_do_skip;
+    wire [7:0] rfx_next_isr     = rfx_emit_eff
+                                  ? (cfg_shift_lsb ? {rfx_bit, isr[7:1]} : {isr[6:0], rfx_bit})
+                                  : isr;
+    wire [3:0] rfx_next_isr_cnt = rfx_emit_eff ? (isr_cnt + 4'd1) : isr_cnt;
+    wire       rfx_is_match     = rfx_emit_eff && ((rfx_next_isr & cfg_match_mask) == (cfg_match_val & cfg_match_mask));
+    wire       rfx_should_exit  = rfx_exit || rfx_err ||
+                                  (imm[5] && rfx_emit_eff && (rfx_next_isr_cnt >= 4'd8)) ||
+                                  (imm[4] && rfx_is_match);
+
+    // MOV source & modifier
+    wire [7:0] mov_src_byte =
+        (imm[7:5] == 3'd0) ? osr :
+        (imm[7:5] == 3'd1) ? isr :
+        (imm[7:5] == 3'd2) ? x_reg :
+        (imm[7:5] == 3'd3) ? y_reg :
+        (imm[7:5] == 3'd4) ? pins :
+        (imm[7:5] == 3'd5) ? crc_reg[7:0] :
+        (imm[7:5] == 3'd6) ? crc_reg[15:8] : 8'd0;
+    wire [7:0] mov_val =
+        (imm[4:3] == 2'd1) ? ~mov_src_byte :
+        (imm[4:3] == 2'd2) ? bitrev8(mov_src_byte) : mov_src_byte;
+
+    // CRC POP_OSR byte selection
+    wire [7:0] crc_msb_raw =
+        (cfg_crc_width == 3'd0) ? {crc_reg[4:0], 3'd0} :
+        (cfg_crc_width == 3'd1) ? crc_reg[7:0] :
+        (cfg_crc_width == 3'd2) ? crc_reg[14:7] :
+        (cfg_crc_width == 3'd3) ? crc_reg[15:8] : crc_reg[31:24];
+    wire [7:0] crc_raw_byte = cfg_crc_lsb ? crc_reg[7:0] : crc_msb_raw;
+    wire [7:0] crc_byte_out = imm[3] ? ~crc_raw_byte : crc_raw_byte;
+
+    // Next PC computation (drives zero-latency ir <= imem[next_pc] prefetch!)
+    wire [5:0] pc_plus1  = pc + 6'd1;
+    wire [5:0] pc_minus1 = pc - 6'd1;
+    wire [5:0] next_pc =
+        !can_exec ? pc :
+        (op == 4'd0)  ? (jmp_taken ? imm[5:0] : pc_plus1) :
+        (op == 4'd4)  ? (imm[7] ? pc_minus1 : pc_plus1) :
+        (op == 4'd8)  ? ((rfx_wait_cdr || (imm[6] && !rfx_should_exit)) ? pc : pc_plus1) :
+        (op == 4'd15) ? pc : pc_plus1;
+
+    // Ring handshake outputs (pure combinational wires, zero self-triggering!)
+    wire in_want_push  = can_exec && (op == 4'd3) && imm[2] && !in_do_skip && (in_next_isr_cnt >= 4'd8);
+    wire rng_want_push = can_exec && (op == 4'd5) && (imm[2:0] == 3'd2 || imm[2:0] == 3'd3);
+    wire rfx_want_push = can_exec && (op == 4'd8) && !rfx_wait_cdr && imm[9] && rfx_emit_eff && (rfx_next_isr_cnt >= 4'd8);
+    wire dup_want_push = dup_samp_en && (dup_samp_next_cnt >= 4'd8);
+
+    wire       rx_want_push = dup_want_push || in_want_push || rng_want_push || rfx_want_push;
+    wire [7:0] rx_want_data = dup_want_push ? dup_samp_next_isr :
+                              in_want_push  ? in_next_isr :
+                              rfx_want_push ? rfx_next_isr : isr;
+
     always @(*) begin
-        ring_tx_pop  = 1'b0;
-        ring_rx_push = 1'b0;
-        ring_rx_data = isr;
-        if (can_exec) begin
-            // Auto-pull on OUT or DUPLEX LAUNCH
-            if ((op == 4'd2 && imm[2] && osr_cnt == 4'd0 && !(imm[0] && stuff_hit) && ring_tx_valid) ||
-                (op == 4'd4 && !imm[10] && osr_cnt == 4'd0 && ring_tx_valid) ||
-                (op == 4'd5 && (imm[2:0] == 3'd0 || imm[2:0] == 3'd1) && ring_tx_valid))
-                ring_tx_pop = 1'b1;
-
-            // Auto-push on IN (when reaching 8 bits)
-            if (op == 4'd3 && imm[2]) begin
-                if ((imm[7:6] == 2'd3) ||
-                    (imm[7:6] == 2'd2 && isr_cnt >= 4'd4) ||
-                    (imm[7:6] == 2'd1 && isr_cnt >= 4'd6) ||
-                    (imm[7:6] == 2'd0 && isr_cnt >= 4'd7 && !(imm[0] && stuff_hit))) begin
-                    ring_rx_push = ring_rx_ready;
-                    if (imm[7:6] == 2'd0)
-                        ring_rx_data = cfg_shift_lsb ? {pins[imm[5:3]], isr[7:1]} : {isr[6:0], pins[imm[5:3]]};
-                    else if (imm[7:6] == 2'd2)
-                        ring_rx_data = cfg_shift_lsb ? {pins[3:0], isr[7:4]} : {isr[3:0], pins[3:0]};
-                    else if (imm[7:6] == 2'd3)
-                        ring_rx_data = pins;
-                end
-            end
-
-            // Auto-push on DUPLEX SAMPLE when final bit/nibble completes the byte
-            if (op == 4'd4 && imm[10]) begin
-                if ((imm[9:8] == 2'd0 && isr_cnt == 4'd7) ||
-                    (imm[9:8] == 2'd1 && isr_cnt == 4'd6) ||
-                    (imm[9:8] == 2'd2 && isr_cnt == 4'd4)) begin
-                    ring_rx_push = ring_rx_ready;
-                    if (imm[9:8] == 2'd0)
-                        ring_rx_data = cfg_shift_lsb ? {pins[cfg_rx_pin], isr[7:1]} : {isr[6:0], pins[cfg_rx_pin]};
-                    else if (imm[9:8] == 2'd1)
-                        ring_rx_data = cfg_shift_lsb ? {pins[2:1], isr[7:2]} : {isr[5:0], pins[2:1]};
-                    else
-                        ring_rx_data = cfg_shift_lsb
-                            ? {{pins[6], pins[5], pins[2], pins[1]}, isr[7:4]}
-                            : {isr[3:0], {pins[6], pins[5], pins[2], pins[1]}};
-                end
-            end
-
-            // Explicit RING PUSH
-            if (op == 4'd5 && (imm[2:0] == 3'd2 || imm[2:0] == 3'd3) && ring_rx_ready) begin
-                ring_rx_push = 1'b1;
-                ring_rx_data = isr;
-            end
-
-            // Auto-push on REFLEX emit when reaching 8th bit
-            if (op == 4'd8 && !rfx_wait_cdr && imm[9] && rfx_emit && !(imm[7] && stuff_hit) && isr_cnt == 4'd7) begin
-                ring_rx_push = ring_rx_ready;
-                ring_rx_data = cfg_shift_lsb ? {rfx_bit, isr[7:1]} : {isr[6:0], rfx_bit};
-            end
-        end
+        ring_tx_pop  = can_exec && (
+            (op == 4'd2 && imm[2] && (osr_cnt == 4'd0) && !(imm[0] && stuff_hit) && ring_tx_valid) ||
+            (op == 4'd4 && !imm[10] && (osr_cnt == 4'd0) && ring_tx_valid) ||
+            (op == 4'd5 && (imm[2:0] == 3'd0 || imm[2:0] == 3'd1) && ring_tx_valid)
+        );
+        ring_rx_push = rx_want_push && ring_rx_ready;
+        ring_rx_data = rx_want_data;
     end
 
-    // Temporaries used inside sequential block
-    reg [7:0]  src_byte;
-    reg [7:0]  cur_osr;
-    reg [3:0]  cur_osr_cnt;
-    reg        tx_bit;
-    reg [3:0]  tx_nib;
-    reg [3:0]  rx_nib;
-    reg [7:0]  next_isr;
-    reg [3:0]  next_isr_cnt;
-    reg        rx_bit;
-    reg        do_skip;
-    reg [7:0]  mov_val;
-    reg [7:0]  crc_byte_out;
-    reg        rfx_should_exit;
-    reg        is_match;
+    wire [5:0] init_pc_next = (we_cfg && (w_cfg_addr == 4'd7)) ? w_cfg_data[5:0] : cfg_init_pc;
 
     // -------------------------------------------------------------------------
     // Main Sequential Engine
@@ -351,6 +427,7 @@ module wf_pec #(
             cfg_slot_mode   <= 2'd0;
             cfg_sync_bypass <= 1'b0;
             cfg_stuff_pol   <= 1'b1;
+            cfg_dup_delay   <= 1'b0;
             cfg_side_pin    <= 3'd0;
             cfg_tx_pin      <= 3'd1;
             cfg_rx_pin      <= 3'd2;
@@ -367,6 +444,7 @@ module wf_pec #(
             pin_oe          <= 8'd0;
             peer_evt_out    <= 4'd0;
             pc              <= 6'd0;
+            ir              <= 20'hF0000;
             delay_cnt       <= 11'd0;
             osr             <= 8'd0;
             osr_cnt         <= 4'd0;
@@ -382,22 +460,23 @@ module wf_pec #(
             crc_ok          <= 1'b0;
             reflex_err      <= 1'b0;
             stuff_err       <= 1'b0;
+            rx_overrun      <= 1'b0;
+            tx_underrun     <= 1'b0;
             match_flag      <= 1'b0;
             cdr_cnt         <= 12'd0;
             nrzi_level      <= 1'b1;
             done            <= 1'b0;
+            dup_pend_valid  <= 1'b0;
+            dup_pend_width  <= 2'd0;
+            dup_pend_crc    <= 1'b0;
+            was_running     <= 1'b0;
         end else begin
             // Always update synchronizers
             pin_meta <= pin_raw_in;
             pin_sync <= pin_meta;
             pin_prev <= pins;
 
-            // Configuration writes (only while stopped!)
             if (!run) begin
-                if (we_imem && (w_imem_addr < 6'd48))
-                    imem[w_imem_addr] <= w_imem_data;
-                if (we_reflex)
-                    reflex[w_reflex_addr] <= w_reflex_data;
                 if (we_cfg) begin
                     case (w_cfg_addr)
                         4'd0: begin
@@ -417,6 +496,7 @@ module wf_pec #(
                             cfg_slot_mode   <= w_cfg_data[9:8];
                             cfg_sync_bypass <= w_cfg_data[10];
                             cfg_stuff_pol   <= w_cfg_data[11];
+                            cfg_dup_delay   <= w_cfg_data[12];
                         end
                         4'd6: begin
                             cfg_side_pin <= w_cfg_data[2:0];
@@ -438,96 +518,110 @@ module wf_pec #(
                     endcase
                 end
 
-                // Reset execution state while preserving config arrays
-                pc           <= cfg_init_pc;
-                delay_cnt    <= 11'd0;
-                osr          <= 8'd0;
-                osr_cnt      <= 4'd0;
-                isr          <= 8'd0;
-                isr_cnt      <= 4'd0;
-                x_reg        <= 8'd0;
-                y_reg        <= 8'd0;
-                rstate       <= 2'd0;
-                ones_cnt     <= 3'd0;
-                prev_tx_bit  <= 1'b0;
-                prev_rx_bit  <= 1'b0;
-                crc_reg      <= cfg_crc_seed;
-                crc_ok       <= 1'b0;
-                reflex_err   <= 1'b0;
-                stuff_err    <= 1'b0;
-                match_flag   <= 1'b0;
-                cdr_cnt      <= 12'd0;
-                nrzi_level   <= 1'b1;
-                done         <= 1'b0;
-                pin_val      <= {4'd0, cfg_init_val};
-                pin_oe       <= {4'd0, cfg_init_oe};
-                peer_evt_out <= 4'd0;
+                // Reset execution state while preserving config arrays & pre-loading ir!
+                // Gate imem read on programming or stop-after-run so unprogrammed cores
+                // keep ir=HALT (zero X-leakage in post-PnR gate-level simulation).
+                pc <= init_pc_next;
+                if (imem_we_eff && (w_imem_addr == init_pc_next))
+                    ir <= w_imem_data;
+                else if (was_running || (we_cfg && (w_cfg_addr == 4'd7)))
+                    ir <= (init_pc_next < 6'd48) ? imem[init_pc_next] : 20'hF0000;
+                was_running <= 1'b0;
+
+                delay_cnt      <= 11'd0;
+                osr            <= 8'd0;
+                osr_cnt        <= 4'd0;
+                isr            <= 8'd0;
+                isr_cnt        <= 4'd0;
+                x_reg          <= 8'd0;
+                y_reg          <= 8'd0;
+                rstate         <= 2'd0;
+                ones_cnt       <= 3'd0;
+                prev_tx_bit    <= 1'b0;
+                prev_rx_bit    <= 1'b0;
+                crc_reg        <= cfg_crc_seed;
+                crc_ok         <= 1'b0;
+                reflex_err     <= 1'b0;
+                stuff_err      <= 1'b0;
+                rx_overrun     <= 1'b0;
+                tx_underrun    <= 1'b0;
+                match_flag     <= 1'b0;
+                cdr_cnt        <= 12'd0;
+                nrzi_level     <= 1'b1;
+                done           <= 1'b0;
+                pin_val        <= {4'd0, cfg_init_val};
+                pin_oe         <= {4'd0, cfg_init_oe};
+                peer_evt_out   <= 4'd0;
+                dup_pend_valid <= 1'b0;
+                dup_pend_width <= 2'd0;
+                dup_pend_crc   <= 1'b0;
             end else begin
+                was_running <= 1'b1;
                 // Active execution: advance CDR timer every clock
                 if (cdr_edge || cdr_wrap)
                     cdr_cnt <= 12'd0;
                 else
                     cdr_cnt <= cdr_cnt + 12'd1;
 
+                // Clear sticky telemetry flags if requested by host
+                if (err_clear) begin
+                    stuff_err   <= 1'b0;
+                    reflex_err  <= 1'b0;
+                    rx_overrun  <= 1'b0;
+                    tx_underrun <= 1'b0;
+                end
+
+                // Sticky RX overrun flag if any auto-push drops a byte into a full ring
+                if (rx_want_push && !ring_rx_ready)
+                    rx_overrun <= 1'b1;
+
+                // Drain pipelined +1-cycle DUPLEX SAMPLE capture (runs independently of LAUNCH!)
+                if (dup_pend_valid) begin
+                    dup_pend_valid <= 1'b0;
+                    isr            <= dup_samp_next_isr;
+                    isr_cnt        <= (dup_samp_next_cnt >= 4'd8) ? 4'd0 : dup_samp_next_cnt;
+                    if (dup_pend_crc && (dup_pend_width == 2'd0))
+                        crc_reg <= crc_step(crc_reg, dup_samp_rxbit, cfg_crc_poly, cfg_crc_width, cfg_crc_lsb);
+                end
+
+                // Always advance PC & zero-latency pre-fetch next instruction into ir!
+                pc <= next_pc;
+                ir <= (next_pc < 6'd48) ? imem[next_pc] : 20'hF0000;
+
                 if (delay_cnt != 11'd0) begin
                     delay_cnt <= delay_cnt - 11'd1;
                 end else if (can_exec) begin
-                    // Apply inline side-set on ANY non-stalled instruction!
                     if (side_en)
                         pin_val[cfg_side_pin] <= side_val;
 
-                    // Default inline delay (SLEEP overrides)
                     if (op != 4'd9 && op != 4'd8)
                         delay_cnt <= {8'd0, idelay};
 
-                    // Default PC advance (JMP / DUPLEX wrap / REFLEX loop / HALT override)
-                    pc <= pc + 6'd1;
-
                     case (op)
-                        // -----------------------------------------------------
                         // 0: JMP cond, target_pc
-                        // -----------------------------------------------------
                         4'd0: begin
                             if (imm[10:6] == 5'd2 && x_reg != 8'd0)
                                 x_reg <= x_reg - 8'd1;
                             if (imm[10:6] == 5'd4 && y_reg != 8'd0)
                                 y_reg <= y_reg - 8'd1;
-                            if (jmp_taken)
-                                pc <= imm[5:0];
                         end
 
-                        // -----------------------------------------------------
                         // 1: WAIT (already met if can_exec)
-                        // -----------------------------------------------------
                         4'd1: ;
 
-                        // -----------------------------------------------------
                         // 2: OUT dst, width, pin_off, auto_pull, crc, stuff
-                        // -----------------------------------------------------
                         4'd2: begin
-                            if (imm[2] && osr_cnt == 4'd0) begin
-                                cur_osr     = ring_tx_data;
-                                cur_osr_cnt = 4'd8;
-                            end else begin
-                                cur_osr     = osr;
-                                cur_osr_cnt = osr_cnt;
-                            end
-
-                            // Bit-stuffing override on TX (1-bit mode)
                             if (imm[0] && stuff_hit) begin
-                                tx_bit      = cfg_stuff_pol ? 1'b0 : ~prev_tx_bit;
-                                // ISO 11898 CAN (!cfg_stuff_pol) counts the stuffed bit as bit 1 of the next run!
                                 ones_cnt    <= cfg_stuff_pol ? 3'd0 : 3'd1;
-                                prev_tx_bit <= tx_bit;
-                                // Drive stuffed bit without consuming OSR!
+                                prev_tx_bit <= out_tx_bit;
                                 case (imm[10:8])
-                                    3'd0: pin_val[imm[5:3]] <= tx_bit;
+                                    3'd0: pin_val[imm[5:3]] <= out_tx_bit;
                                     3'd1: begin
                                         pin_val[imm[5:3]] <= 1'b0;
-                                        pin_oe[imm[5:3]]  <= !tx_bit;
+                                        pin_oe[imm[5:3]]  <= !out_tx_bit;
                                     end
-                                    3'd5: begin // NRZI differential (0 toggles, 1 holds)
-                                        if (!tx_bit) begin
+                                    3'd5: begin
+                                        if (!out_tx_bit) begin
                                             nrzi_level   <= !nrzi_level;
                                             pin_val[1:0] <= {!nrzi_level, nrzi_level};
                                         end else begin
@@ -536,77 +630,73 @@ module wf_pec #(
                                     end
                                     default: ;
                                 endcase
-                                osr     <= cur_osr;
-                                osr_cnt <= cur_osr_cnt;
+                                osr     <= out_cur_osr;
+                                osr_cnt <= out_cur_osr_cnt;
                             end else begin
-                                tx_bit = cfg_shift_lsb ? cur_osr[0] : cur_osr[7];
-                                tx_nib = cfg_shift_lsb ? cur_osr[3:0] : cur_osr[7:4];
+                                if (!imm[2] && (osr_cnt == 4'd0))
+                                    tx_underrun <= 1'b1;
 
-                                // Update TX bit-stuff counter if enabled
                                 if (imm[0]) begin
                                     if (cfg_stuff_pol)
-                                        ones_cnt <= tx_bit ? (ones_cnt + 3'd1) : 3'd0;
+                                        ones_cnt <= out_tx_bit ? (ones_cnt + 3'd1) : 3'd0;
                                     else
-                                        ones_cnt <= (tx_bit == prev_tx_bit) ? (ones_cnt + 3'd1) : 3'd1;
-                                    prev_tx_bit <= tx_bit;
+                                        ones_cnt <= (out_tx_bit == prev_tx_bit) ? (ones_cnt + 3'd1) : 3'd1;
+                                    prev_tx_bit <= out_tx_bit;
                                 end
 
-                                // Feed CRC if enabled
                                 if (imm[1])
-                                    crc_reg <= crc_step(crc_reg, tx_bit, cfg_crc_poly, cfg_crc_width, cfg_crc_lsb);
+                                    crc_reg <= crc_step(crc_reg, out_tx_bit, cfg_crc_poly, cfg_crc_width, cfg_crc_lsb);
 
-                                // Drive destination
                                 case (imm[10:8])
-                                    3'd0: begin // PINS_VAL push-pull
+                                    3'd0: begin
                                         if (imm[7:6] == 2'd0)
-                                            pin_val[imm[5:3]] <= tx_bit;
+                                            pin_val[imm[5:3]] <= out_tx_bit;
                                         else if (imm[7:6] == 2'd1)
-                                            pin_val[1:0] <= cfg_shift_lsb ? cur_osr[1:0] : cur_osr[7:6];
+                                            pin_val[1:0] <= cfg_shift_lsb ? out_cur_osr[1:0] : out_cur_osr[7:6];
                                         else if (imm[7:6] == 2'd2)
-                                            {pin_val[6], pin_val[5], pin_val[2], pin_val[1]} <= tx_nib;
+                                            {pin_val[6], pin_val[5], pin_val[2], pin_val[1]} <= out_tx_nib;
                                         else
-                                            pin_val <= cur_osr;
+                                            pin_val <= out_cur_osr;
                                     end
-                                    3'd1: begin // PINS_OD open-drain (0=drive low, 1=release)
+                                    3'd1: begin
                                         pin_val[imm[5:3]] <= 1'b0;
-                                        pin_oe[imm[5:3]]  <= !tx_bit;
+                                        pin_oe[imm[5:3]]  <= !out_tx_bit;
                                     end
-                                    3'd2: begin // PINDIRS
+                                    3'd2: begin
                                         if (imm[7:6] == 2'd0)
-                                            pin_oe[imm[5:3]] <= tx_bit;
+                                            pin_oe[imm[5:3]] <= out_tx_bit;
                                         else
-                                            pin_oe[3:0] <= tx_nib;
+                                            pin_oe[3:0] <= out_tx_nib;
                                     end
-                                    3'd3: x_reg <= cur_osr;
-                                    3'd4: y_reg <= cur_osr;
-                                    3'd5: begin // NRZI differential D+/D- on pins[1:0]
-                                        if (!tx_bit) begin
+                                    3'd3: x_reg <= out_cur_osr;
+                                    3'd4: y_reg <= out_cur_osr;
+                                    3'd5: begin
+                                        if (!out_tx_bit) begin
                                             nrzi_level   <= !nrzi_level;
                                             pin_val[1:0] <= {!nrzi_level, nrzi_level};
                                         end else begin
                                             pin_val[1:0] <= {nrzi_level, !nrzi_level};
                                         end
                                     end
-                                    3'd6: begin // Manchester: imm[5] selects 1st half (0) vs 2nd half (1)
-                                        pin_val[{1'b0, imm[4:3]}] <= imm[5] ? tx_bit : !tx_bit;
+                                    3'd6: begin
+                                        pin_val[{1'b0, imm[4:3]}] <= imm[5] ? out_tx_bit : !out_tx_bit;
                                     end
                                     default: ;
                                 endcase
 
-                                // Advance OSR (for Manchester 1st half imm[10:8]==6 && !imm[5], hold OSR!)
                                 if (!(imm[10:8] == 3'd6 && !imm[5])) begin
                                     case (imm[7:6])
                                         2'd0: begin
-                                            osr     <= cfg_shift_lsb ? {1'b0, cur_osr[7:1]} : {cur_osr[6:0], 1'b0};
-                                            osr_cnt <= (cur_osr_cnt > 4'd0) ? (cur_osr_cnt - 4'd1) : 4'd0;
+                                            osr     <= cfg_shift_lsb ? {1'b0, out_cur_osr[7:1]} : {out_cur_osr[6:0], 1'b0};
+                                            osr_cnt <= (out_cur_osr_cnt > 4'd0) ? (out_cur_osr_cnt - 4'd1) : 4'd0;
                                         end
                                         2'd1: begin
-                                            osr     <= cfg_shift_lsb ? {2'b0, cur_osr[7:2]} : {cur_osr[5:0], 2'b0};
-                                            osr_cnt <= (cur_osr_cnt >= 4'd2) ? (cur_osr_cnt - 4'd2) : 4'd0;
+                                            osr     <= cfg_shift_lsb ? {2'b0, out_cur_osr[7:2]} : {out_cur_osr[5:0], 2'b0};
+                                            osr_cnt <= (out_cur_osr_cnt >= 4'd2) ? (out_cur_osr_cnt - 4'd2) : 4'd0;
                                         end
                                         2'd2: begin
-                                            osr     <= cfg_shift_lsb ? {4'b0, cur_osr[7:4]} : {cur_osr[3:0], 4'b0};
-                                            osr_cnt <= (cur_osr_cnt >= 4'd4) ? (cur_osr_cnt - 4'd4) : 4'd0;
+                                            osr     <= cfg_shift_lsb ? {4'b0, out_cur_osr[7:4]} : {out_cur_osr[3:0], 4'b0};
+                                            osr_cnt <= (out_cur_osr_cnt >= 4'd4) ? (out_cur_osr_cnt - 4'd4) : 4'd0;
                                         end
                                         default: begin
                                             osr     <= 8'd0;
@@ -617,141 +707,78 @@ module wf_pec #(
                             end
                         end
 
-                        // -----------------------------------------------------
                         // 3: IN src, width, pin_off, auto_push, crc, stuff
-                        // -----------------------------------------------------
                         4'd3: begin
-                            case (imm[10:8])
-                                3'd0: rx_bit = pins[imm[5:3]];
-                                3'd1: rx_bit = x_reg[0];
-                                3'd2: rx_bit = y_reg[0];
-                                3'd3: rx_bit = 1'b0;
-                                3'd4: rx_bit = 1'b1;
-                                default: rx_bit = pins[0];
-                            endcase
-
-                            do_skip = imm[0] && stuff_hit;
                             if (imm[0]) begin
-                                if (do_skip) begin
-                                    if (cfg_stuff_pol && rx_bit)
+                                if (in_do_skip) begin
+                                    if (cfg_stuff_pol && in_rx_bit)
                                         stuff_err <= 1'b1;
                                     ones_cnt <= cfg_stuff_pol ? 3'd0 : 3'd1;
                                 end else if (cfg_stuff_pol) begin
-                                    ones_cnt <= rx_bit ? (ones_cnt + 3'd1) : 3'd0;
+                                    ones_cnt <= in_rx_bit ? (ones_cnt + 3'd1) : 3'd0;
                                 end else begin
-                                    ones_cnt <= (rx_bit == prev_rx_bit) ? (ones_cnt + 3'd1) : 3'd1;
+                                    ones_cnt <= (in_rx_bit == prev_rx_bit) ? (ones_cnt + 3'd1) : 3'd1;
                                 end
-                                prev_rx_bit <= rx_bit;
+                                prev_rx_bit <= in_rx_bit;
                             end
 
-                            if (!do_skip) begin
+                            if (!in_do_skip) begin
                                 if (imm[1])
-                                    crc_reg <= crc_step(crc_reg, rx_bit, cfg_crc_poly, cfg_crc_width, cfg_crc_lsb);
+                                    crc_reg <= crc_step(crc_reg, in_rx_bit, cfg_crc_poly, cfg_crc_width, cfg_crc_lsb);
 
-                                case (imm[7:6])
-                                    2'd0: begin
-                                        next_isr     = cfg_shift_lsb ? {rx_bit, isr[7:1]} : {isr[6:0], rx_bit};
-                                        next_isr_cnt = isr_cnt + 4'd1;
-                                    end
-                                    2'd1: begin
-                                        next_isr     = cfg_shift_lsb ? {pins[2:1], isr[7:2]} : {isr[5:0], pins[2:1]};
-                                        next_isr_cnt = isr_cnt + 4'd2;
-                                    end
-                                    2'd2: begin
-                                        next_isr     = cfg_shift_lsb ? {pins[3:0], isr[7:4]} : {isr[3:0], pins[3:0]};
-                                        next_isr_cnt = isr_cnt + 4'd4;
-                                    end
-                                    default: begin
-                                        case (imm[10:8])
-                                            3'd1: next_isr = x_reg;
-                                            3'd2: next_isr = y_reg;
-                                            3'd6: next_isr = crc_reg[7:0];
-                                            3'd7: next_isr = {crc_ok, reflex_err, stuff_err, match_flag, rstate, 2'b00};
-                                            default: next_isr = pins;
-                                        endcase
-                                        next_isr_cnt = 4'd8;
-                                    end
-                                endcase
-
-                                if (imm[2] && next_isr_cnt >= 4'd8) begin
-                                    isr     <= next_isr;
+                                if (imm[2] && (in_next_isr_cnt >= 4'd8)) begin
+                                    isr     <= in_next_isr;
                                     isr_cnt <= 4'd0;
                                 end else begin
-                                    isr     <= next_isr;
-                                    isr_cnt <= next_isr_cnt;
+                                    isr     <= in_next_isr;
+                                    isr_cnt <= in_next_isr_cnt;
                                 end
                             end
                         end
 
-                        // -----------------------------------------------------
                         // 4: DUPLEX (Zero-Bubble Full-Duplex 1/2/4-bit @ f_clk/2!)
-                        // -----------------------------------------------------
                         4'd4: begin
                             if (!imm[10]) begin
-                                // LAUNCH phase: auto-pop if OSR empty, drive TX pin(s)
-                                if (osr_cnt == 4'd0) begin
-                                    cur_osr     = ring_tx_data;
-                                    cur_osr_cnt = 4'd8;
-                                end else begin
-                                    cur_osr     = osr;
-                                    cur_osr_cnt = osr_cnt;
-                                end
-
+                                // LAUNCH phase
                                 if (imm[9:8] == 2'd0) begin
-                                    // 1-bit SPI
-                                    tx_bit = cfg_shift_lsb ? cur_osr[0] : cur_osr[7];
-                                    pin_val[cfg_tx_pin] <= tx_bit;
-                                    osr     <= cfg_shift_lsb ? {1'b0, cur_osr[7:1]} : {cur_osr[6:0], 1'b0};
-                                    osr_cnt <= cur_osr_cnt - 4'd1;
+                                    pin_val[cfg_tx_pin] <= dup_tx_bit;
+                                    osr     <= cfg_shift_lsb ? {1'b0, dup_cur_osr[7:1]} : {dup_cur_osr[6:0], 1'b0};
+                                    osr_cnt <= dup_cur_osr_cnt - 4'd1;
                                     if (imm[6])
-                                        crc_reg <= crc_step(crc_reg, tx_bit, cfg_crc_poly, cfg_crc_width, cfg_crc_lsb);
+                                        crc_reg <= crc_step(crc_reg, dup_tx_bit, cfg_crc_poly, cfg_crc_width, cfg_crc_lsb);
                                 end else if (imm[9:8] == 2'd1) begin
-                                    // 2-bit Dual-SPI on pins[2:1]
-                                    pin_val[2:1] <= cfg_shift_lsb ? cur_osr[1:0] : cur_osr[7:6];
-                                    osr          <= cfg_shift_lsb ? {2'b0, cur_osr[7:2]} : {cur_osr[5:0], 2'b0};
-                                    osr_cnt      <= cur_osr_cnt - 4'd2;
+                                    pin_val[2:1] <= cfg_shift_lsb ? dup_cur_osr[1:0] : dup_cur_osr[7:6];
+                                    osr          <= cfg_shift_lsb ? {2'b0, dup_cur_osr[7:2]} : {dup_cur_osr[5:0], 2'b0};
+                                    osr_cnt      <= dup_cur_osr_cnt - 4'd2;
                                 end else begin
-                                    // 4-bit Quad-SPI on {pin6, pin5, pin2, pin1}
-                                    tx_nib = cfg_shift_lsb ? cur_osr[3:0] : cur_osr[7:4];
-                                    {pin_val[6], pin_val[5], pin_val[2], pin_val[1]} <= tx_nib;
-                                    osr     <= cfg_shift_lsb ? {4'b0, cur_osr[7:4]} : {cur_osr[3:0], 4'b0};
-                                    osr_cnt <= cur_osr_cnt - 4'd4;
+                                    {pin_val[6], pin_val[5], pin_val[2], pin_val[1]} <= dup_tx_nib;
+                                    osr     <= cfg_shift_lsb ? {4'b0, dup_cur_osr[7:4]} : {dup_cur_osr[3:0], 4'b0};
+                                    osr_cnt <= dup_cur_osr_cnt - 4'd4;
                                 end
                             end else begin
-                                // SAMPLE phase: capture RX pin(s), auto-commit on byte boundary
-                                if (imm[9:8] == 2'd0) begin
-                                    rx_bit       = pins[cfg_rx_pin];
-                                    next_isr     = cfg_shift_lsb ? {rx_bit, isr[7:1]} : {isr[6:0], rx_bit};
-                                    next_isr_cnt = isr_cnt + 4'd1;
-                                    if (imm[6])
-                                        crc_reg <= crc_step(crc_reg, rx_bit, cfg_crc_poly, cfg_crc_width, cfg_crc_lsb);
-                                end else if (imm[9:8] == 2'd1) begin
-                                    next_isr     = cfg_shift_lsb ? {pins[2:1], isr[7:2]} : {isr[5:0], pins[2:1]};
-                                    next_isr_cnt = isr_cnt + 4'd2;
+                                // SAMPLE phase: immediate or +1-cycle pipelined for high-latency PCB/pads
+                                if (cfg_dup_delay) begin
+                                    dup_pend_valid <= 1'b1;
+                                    dup_pend_width <= imm[9:8];
+                                    dup_pend_crc   <= imm[6];
                                 end else begin
-                                    rx_nib       = {pins[6], pins[5], pins[2], pins[1]};
-                                    next_isr     = cfg_shift_lsb ? {rx_nib, isr[7:4]} : {isr[3:0], rx_nib};
-                                    next_isr_cnt = isr_cnt + 4'd4;
+                                    isr     <= dup_samp_next_isr;
+                                    isr_cnt <= (dup_samp_next_cnt >= 4'd8) ? 4'd0 : dup_samp_next_cnt;
+                                    if (imm[6] && (imm[9:8] == 2'd0))
+                                        crc_reg <= crc_step(crc_reg, dup_samp_rxbit, cfg_crc_poly, cfg_crc_width, cfg_crc_lsb);
                                 end
-
-                                isr     <= next_isr;
-                                isr_cnt <= (next_isr_cnt >= 4'd8) ? 4'd0 : next_isr_cnt;
                             end
-
-                            // Auto-wrap back 1 instruction for 2-cycle f_clk/2 streaming!
-                            if (imm[7])
-                                pc <= pc - 6'd1;
                         end
 
-                        // -----------------------------------------------------
                         // 5: RING (explicit PULL/PUSH/LOAD_IMM)
-                        // -----------------------------------------------------
                         4'd5: begin
                             case (imm[2:0])
                                 3'd0, 3'd1: begin
                                     if (ring_tx_valid) begin
                                         osr     <= ring_tx_data;
                                         osr_cnt <= 4'd8;
+                                    end else if (imm[2:0] == 3'd1) begin
+                                        tx_underrun <= 1'b1;
                                     end
                                 end
                                 3'd2, 3'd3: begin
@@ -764,9 +791,7 @@ module wf_pec #(
                             endcase
                         end
 
-                        // -----------------------------------------------------
-                        // 6: SET (masked pins/oe, X, Y, rstate, CDR)
-                        // -----------------------------------------------------
+                        // 6: SET
                         4'd6: begin
                             case (imm[10:8])
                                 3'd0: pin_val[3:0] <= (pin_val[3:0] & ~imm[7:4]) | (imm[3:0] & imm[7:4]);
@@ -786,25 +811,8 @@ module wf_pec #(
                             endcase
                         end
 
-                        // -----------------------------------------------------
-                        // 7: MOV dst, src, mod (none/invert/bitrev)
-                        // -----------------------------------------------------
+                        // 7: MOV
                         4'd7: begin
-                            case (imm[7:5])
-                                3'd0: src_byte = osr;
-                                3'd1: src_byte = isr;
-                                3'd2: src_byte = x_reg;
-                                3'd3: src_byte = y_reg;
-                                3'd4: src_byte = pins;
-                                3'd5: src_byte = crc_reg[7:0];
-                                3'd6: src_byte = crc_reg[15:8];
-                                default: src_byte = 8'd0;
-                            endcase
-                            case (imm[4:3])
-                                2'd1: mov_val = ~src_byte;
-                                2'd2: mov_val = bitrev8(src_byte);
-                                default: mov_val = src_byte;
-                            endcase
                             case (imm[10:8])
                                 3'd0: begin osr <= mov_val; osr_cnt <= 4'd8; end
                                 3'd1: begin isr <= mov_val; isr_cnt <= 4'd8; end
@@ -816,34 +824,24 @@ module wf_pec #(
                             endcase
                         end
 
-                        // -----------------------------------------------------
-                        // 8: REFLEX (Single-Cycle Direct Event-Table Execution!)
-                        // -----------------------------------------------------
+                        // 8: REFLEX
                         4'd8: begin
-                            if (rfx_wait_cdr) begin
-                                // Stay at PC waiting for next CDR mid-bit tick
-                                pc <= pc;
-                            end else begin
+                            if (!rfx_wait_cdr) begin
                                 rstate <= rfx_nstate;
                                 if (rfx_err)
                                     reflex_err <= 1'b1;
                                 if (rfx_drv) begin
-                                    pin_val[rfx_base]               <= rfx_out[0];
-                                    pin_val[(rfx_base + 3'd1)&3'd7] <= rfx_out[1];
-                                    pin_oe[rfx_base]                <= rfx_oe;
-                                    pin_oe[(rfx_base + 3'd1)&3'd7]  <= rfx_oe;
+                                    pin_val[rfx_base]   <= rfx_out[0];
+                                    pin_val[rfx_basep1] <= rfx_out[1];
+                                    pin_oe[rfx_base]    <= rfx_oe;
+                                    pin_oe[rfx_basep1]  <= rfx_oe;
                                 end
                                 if (rfx_rst1)
                                     ones_cnt <= 3'd0;
 
-                                next_isr     = isr;
-                                next_isr_cnt = isr_cnt;
-                                is_match     = 1'b0;
-
                                 if (rfx_emit) begin
-                                    do_skip = imm[7] && stuff_hit;
                                     if (imm[7]) begin
-                                        if (do_skip) begin
+                                        if (rfx_do_skip) begin
                                             if (cfg_stuff_pol && rfx_bit)
                                                 stuff_err <= 1'b1;
                                             ones_cnt <= cfg_stuff_pol ? 3'd0 : 3'd1;
@@ -855,48 +853,33 @@ module wf_pec #(
                                         prev_rx_bit <= rfx_bit;
                                     end
 
-                                    if (!do_skip) begin
-                                        next_isr     = cfg_shift_lsb ? {rfx_bit, isr[7:1]} : {isr[6:0], rfx_bit};
-                                        next_isr_cnt = isr_cnt + 4'd1;
+                                    if (!rfx_do_skip) begin
                                         if (imm[8])
                                             crc_reg <= crc_step(crc_reg, rfx_bit, cfg_crc_poly, cfg_crc_width, cfg_crc_lsb);
-                                        is_match = ((next_isr & cfg_match_mask) == (cfg_match_val & cfg_match_mask));
-                                        if (is_match)
+                                        if (rfx_is_match)
                                             match_flag <= 1'b1;
 
-                                        if (imm[4] && is_match && imm[3]) begin
-                                            isr     <= next_isr;
+                                        if (imm[4] && rfx_is_match && imm[3]) begin
+                                            isr     <= rfx_next_isr;
                                             isr_cnt <= 4'd0;
-                                        end else if (imm[9] && next_isr_cnt >= 4'd8) begin
-                                            isr     <= next_isr;
+                                        end else if (imm[9] && (rfx_next_isr_cnt >= 4'd8)) begin
+                                            isr     <= rfx_next_isr;
                                             isr_cnt <= 4'd0;
                                         end else begin
-                                            isr     <= next_isr;
-                                            isr_cnt <= next_isr_cnt;
+                                            isr     <= rfx_next_isr;
+                                            isr_cnt <= rfx_next_isr_cnt;
                                         end
                                     end
                                 end
-
-                                rfx_should_exit = rfx_exit || rfx_err ||
-                                                  (imm[5] && rfx_emit && !(imm[7] && stuff_hit) && (next_isr_cnt >= 4'd8)) ||
-                                                  (imm[4] && is_match);
-                                if (imm[6] && !rfx_should_exit)
-                                    pc <= pc;
-                                else
-                                    pc <= pc + 6'd1;
                             end
                         end
 
-                        // -----------------------------------------------------
                         // 9: SLEEP imm11
-                        // -----------------------------------------------------
                         4'd9: begin
                             delay_cnt <= imm;
                         end
 
-                        // -----------------------------------------------------
-                        // 10: EVENT (Inter-PEC Hardware Signal)
-                        // -----------------------------------------------------
+                        // 10: EVENT
                         4'd10: begin
                             if (!imm[10])
                                 peer_evt_out <= imm[3:0];
@@ -904,30 +887,18 @@ module wf_pec #(
                                 peer_evt_out <= (peer_evt_out & ~imm[7:4]) | (imm[3:0] & imm[7:4]);
                         end
 
-                        // -----------------------------------------------------
                         // 11: CRC_OP
-                        // -----------------------------------------------------
                         4'd11: begin
                             case (imm[2:0])
                                 3'd0: begin
                                     crc_reg <= cfg_crc_seed;
                                     crc_ok  <= 1'b0;
                                 end
-                                3'd1: begin // POP_OSR: load next CRC byte (LSB or MSB-first; imm[3]=invert, imm[4]=7-bit tail for CRC-15!)
-                                    if (cfg_crc_lsb) begin
-                                        crc_byte_out = imm[3] ? ~crc_reg[7:0] : crc_reg[7:0];
-                                        crc_reg      <= {8'd0, crc_reg[31:8]};
-                                    end else begin
-                                        case (cfg_crc_width)
-                                            3'd0: crc_byte_out = {crc_reg[4:0], 3'd0};
-                                            3'd1: crc_byte_out = crc_reg[7:0];
-                                            3'd2: crc_byte_out = crc_reg[14:7];
-                                            3'd3: crc_byte_out = crc_reg[15:8];
-                                            default: crc_byte_out = crc_reg[31:24];
-                                        endcase
-                                        if (imm[3]) crc_byte_out = ~crc_byte_out;
+                                3'd1: begin
+                                    if (cfg_crc_lsb)
+                                        crc_reg <= {8'd0, crc_reg[31:8]};
+                                    else
                                         crc_reg <= {crc_reg[23:0], 8'd0};
-                                    end
                                     osr     <= crc_byte_out;
                                     osr_cnt <= imm[4] ? 4'd7 : 4'd8;
                                 end
@@ -940,9 +911,7 @@ module wf_pec #(
                             endcase
                         end
 
-                        // -----------------------------------------------------
-                        // 12: CFG_DYN (Runtime Firmware Config Tweak)
-                        // -----------------------------------------------------
+                        // 12: CFG_DYN
                         4'd12: begin
                             case (imm[10:8])
                                 3'd0: cfg_shift_lsb   <= imm[0];
@@ -951,13 +920,12 @@ module wf_pec #(
                                 3'd3: cfg_stuff_k     <= imm[2:0];
                                 3'd4: cfg_side_pin    <= imm[2:0];
                                 3'd5: cfg_slot_mode   <= imm[1:0];
+                                3'd6: cfg_dup_delay   <= imm[0];
                                 default: ;
                             endcase
                         end
 
-                        // -----------------------------------------------------
-                        // 13: MATCH (Pattern match against ISR)
-                        // -----------------------------------------------------
+                        // 13: MATCH
                         4'd13: begin
                             if (imm[8])
                                 match_flag <= ((isr & cfg_match_mask) == (imm[7:0] & cfg_match_mask));
@@ -965,17 +933,12 @@ module wf_pec #(
                                 match_flag <= (isr == imm[7:0]);
                         end
 
-                        // -----------------------------------------------------
                         // 14: NOP
-                        // -----------------------------------------------------
                         4'd14: ;
 
-                        // -----------------------------------------------------
                         // 15: HALT
-                        // -----------------------------------------------------
                         4'd15: begin
                             done <= 1'b1;
-                            pc   <= pc;
                             if (imm[0])
                                 pin_oe <= 8'd0;
                         end

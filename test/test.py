@@ -135,3 +135,56 @@ async def test_spi_mode0_full_duplex_pins_only(dut):
     host_rx = [(rx_nibs[2 * i] << 4) | rx_nibs[2 * i + 1] for i in range(len(tx_bytes))]
     assert slave_rx == tx_bytes, f"SPI MOSI mismatch: got {[hex(x) for x in slave_rx]} exp {[hex(x) for x in tx_bytes]}"
     assert host_rx == slave_tx, f"SPI MISO mismatch: got {[hex(x) for x in host_rx]} exp {[hex(x) for x in slave_tx]}"
+
+
+@cocotb.test()
+async def test_slow_host_and_telemetry_pins_only(dut):
+    """Verify slow_host_mode (multi-cycle async RP2350 strobes) & sticky telemetry strictly via external pins."""
+    cocotb.start_soon(Clock(dut.clk, 16.6, unit="ns").start())  # 60 MHz
+    await reset_dut(dut)
+
+    # Enable slow_host_mode=1 using 1 fast command
+    await send_cfg_cmd(dut, a.status_sel_cmd(0, slow_host=True))
+    dut.ui_in.value = 0
+    await ClockCycles(dut.clk, 4)
+
+    async def send_cmd_slow(word: int):
+        for shift in range(28, -1, -4):
+            nib = (word >> shift) & 0xF
+            dut.ui_in.value = (1 << 6) | nib
+            await ClockCycles(dut.clk, 3)
+            dut.ui_in.value = (1 << 6) | (1 << 4) | nib
+            await ClockCycles(dut.clk, 6)  # held HIGH 6 clocks (must count as 1 nibble!)
+            dut.ui_in.value = (1 << 6) | nib
+            await ClockCycles(dut.clk, 3)
+        dut.ui_in.value = (1 << 6) | (1 << 5)
+        await ClockCycles(dut.clk, 6)
+        dut.ui_in.value = 0
+        await ClockCycles(dut.clk, 3)
+
+    # Load tiny program that triggers sticky tx_underrun (RING_PULL_NOBLOCK on empty ring) then halts
+    prog = a.LaneProgram(lane=0)
+    prog.cfg_mode(slot_mode=a.SLOT_RX_ONLY, shift_lsb=False)
+    prog.cfg_init(pc=0, val=0, oe=0)
+    prog.ring_op(a.RING_PULL_NOBLOCK)
+    prog.halt()
+    for cmd in prog.to_commands():
+        await send_cmd_slow(cmd)
+    await send_cmd_slow(a.global_ctrl_cmd(pec0_run=True, ring_mode=a.RING_UNIFIED_128, ring_flush=True))
+    await ClockCycles(dut.clk, 10)
+
+    # Read status_sel=0 (done) -> pec0_done (uo_out[6]) == 1
+    await send_cmd_slow(a.status_sel_cmd(0, slow_host=True))
+    await Timer(1, unit="ns")
+    assert ((int(dut.uo_out.value) >> 6) & 1) == 1, f"Expected pec0_done=1, got uo={int(dut.uo_out.value):02x}"
+
+    # Read status_sel=5 ({rx_overrun, tx_underrun}) -> tx_underrun (uo_out[6]) == 1
+    await send_cmd_slow(a.status_sel_cmd(5, slow_host=True))
+    await Timer(1, unit="ns")
+    assert ((int(dut.uo_out.value) >> 6) & 3) == 1, f"Expected tx_underrun=1, got uo={int(dut.uo_out.value):02x}"
+
+    # Clear sticky errors with err_clear=True -> must return to 0!
+    await send_cmd_slow(a.status_sel_cmd(5, slow_host=True, err_clear=True))
+    await ClockCycles(dut.clk, 2)
+    await Timer(1, unit="ns")
+    assert ((int(dut.uo_out.value) >> 6) & 3) == 0, f"Expected errors cleared, got uo={int(dut.uo_out.value):02x}"

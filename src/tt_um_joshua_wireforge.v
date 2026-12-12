@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // WireForge — Unified Dual-Core Programmable Protocol Emulator ASIC
-// Target: Tiny Tapeout IHP 130nm SG13CMOS5L (8x4 tiles, 100 MHz target)
+// Target: Tiny Tapeout IHP 130nm SG13CMOS5L (8x4 tiles)
 // Author: Joshua Okolo
 //
 // Architecture Highlights:
 //   1. Zero hardcoded protocol FSMs — every protocol (UART, SPI 0-3 controller/target,
 //      Quad-SPI, I2C + stretching, USB LS/FS NRZI+CRC, 10BASE-T Manchester+CRC, CAN,
-//      1-Wire, PS/2, I2S, WS2812B, quadrature, and post-freeze protocols) runs as
+//      1-Wire, PS/2, I2S, WS2812B, Joybus, SWD, and post-freeze protocols) runs as
 //      loaded firmware on two symmetric Protocol Execution Cores (PEC0, PEC1).
-//   2. Unified 128-Byte 4-Bank Zero-Copy Ownership-Transfer Ring Fabric serving BOTH
+//   2. Unified 128-Byte 4-Bank FWFT Zero-Copy Ownership-Transfer Ring Fabric serving BOTH
 //      programmable cores: unified 128B mode, split 64B+64B concurrent mode, or
 //      zero-copy hardware protocol bridge (PEC0 <-> PEC1 with zero host CPU!).
-//   3. Single-cycle Direct Reflex Table (100M pairs/s stateful decoding) + generic
-//      32-bit CRC/LFSR + bit-stuffer/unstuffer + edge-realigned digital CDR per core.
-//   4. 4-bit nibble command port (9 clocks/cmd, 11.4x faster reload) + independent
-//      multi-mode hardware trigger reflex (2-FF async, dual-edge fast, or 1-cycle sync).
+//   3. Zero-latency instruction prefetch + Single-cycle Direct Reflex Table + generic
+//      32-bit CRC/LFSR + bit-stuffer/unstuffer + edge-realigned digital CDR +
+//      pipelined DUPLEX MISO capture + sticky hardware error telemetry per core.
+//   4. 4-bit nibble command port (9 clocks/cmd fast sync OR 2-FF slow-host RP2350 mode)
+//      + independent multi-mode hardware trigger reflex (2-FF async, dual-edge, or 1-cycle).
 module tt_um_joshua_wireforge (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
@@ -36,9 +37,8 @@ module tt_um_joshua_wireforge (
         if (inhibit) stop_sync <= 2'b11;
         else         stop_sync <= {stop_sync[0], 1'b0};
     end
-    // pin_safe includes raw ui_in[7] for 0-cycle combinational output-enable kill-switch;
-    // run_safe uses ONLY synchronized stop_sync[1] so async ui_in[7] never races clocked FF enables!
-    wire safe     = !disabled && !ui_in[7] && !stop_sync[1];
+    // Dedicated low-fanout output safety gate (decouples rst_n I/O paths from internal FF reset tree!)
+    wire safe     = rst_n && ena && !ui_in[7] && !stop_sync[1];
     wire run_safe = !disabled && !stop_sync[1];
 
     // -------------------------------------------------------------------------
@@ -50,18 +50,54 @@ module tt_um_joshua_wireforge (
     wire [6:0]  cmd_addr;
     wire [21:0] cmd_data;
 
+    reg         slow_host_mode; // cmd_op=7, cmd_data[3]: 1=2-FF edge-detected RP2350 host mode
+
     wf_cfg_port u_cfg (
-        .clk       (clk),
-        .rst       (disabled),
-        .cfg_mode  (cfg_mode),
-        .nibble_in (ui_in[3:0]),
-        .strobe    (ui_in[4]),
-        .commit    (ui_in[5]),
-        .cmd_valid (cmd_valid),
-        .cmd_op    (cmd_op),
-        .cmd_addr  (cmd_addr),
-        .cmd_data  (cmd_data)
+        .clk            (clk),
+        .rst            (disabled),
+        .cfg_mode       (cfg_mode),
+        .slow_host_mode (slow_host_mode),
+        .nibble_in      (ui_in[3:0]),
+        .strobe         (ui_in[4]),
+        .commit         (ui_in[5]),
+        .cmd_valid      (cmd_valid),
+        .cmd_op         (cmd_op),
+        .cmd_addr       (cmd_addr),
+        .cmd_data       (cmd_data)
     );
+
+    // -------------------------------------------------------------------------
+    // Optional Slow-Host 2-FF Synchronizers for Streaming Strobe / Pop (ui_in[4:5])
+    // -------------------------------------------------------------------------
+    (* async_reg = "true" *) reg host_tx_meta, host_rx_meta;
+    reg host_tx_sync, host_tx_prev;
+    reg host_rx_sync, host_rx_prev;
+
+    wire stream_host_active = run_safe && !cfg_mode;
+
+    always @(posedge clk) begin
+        if (disabled) begin
+            host_tx_meta <= 1'b0;
+            host_tx_sync <= 1'b0;
+            host_tx_prev <= 1'b0;
+            host_rx_meta <= 1'b0;
+            host_rx_sync <= 1'b0;
+            host_rx_prev <= 1'b0;
+        end else begin
+            host_tx_meta <= stream_host_active && ui_in[4];
+            host_tx_sync <= host_tx_meta;
+            host_tx_prev <= host_tx_sync;
+
+            host_rx_meta <= stream_host_active && ui_in[5];
+            host_rx_sync <= host_rx_meta;
+            host_rx_prev <= host_rx_sync;
+        end
+    end
+
+    wire host_tx_valid_eff = slow_host_mode ? (stream_host_active && host_tx_sync && !host_tx_prev)
+                                            : (stream_host_active && ui_in[4]);
+    wire host_rx_ready_eff = slow_host_mode ? (stream_host_active && host_rx_sync && !host_rx_prev)
+                                            : (stream_host_active && ui_in[5]);
 
     // -------------------------------------------------------------------------
     // Global Control Registers
@@ -73,7 +109,8 @@ module tt_um_joshua_wireforge (
     reg        wide_pin_en;     // 1 = PEC0 owns uio[7:0] (QSPI / 8-pin protocols)
     reg [1:0]  trig_mode;       // 00=off, 01=2FF async, 10=dual-edge, 11=1-cyc sync
     reg        ring_flush;
-    reg [1:0]  status_sel;      // selects uo_out[7:6] meaning
+    reg [2:0]  status_sel;      // selects uo_out[7:6] telemetry meaning
+    reg        err_clear_pulse;
     reg        hitless_arm;
     reg [1:0]  hitless_target;
 
@@ -84,21 +121,28 @@ module tt_um_joshua_wireforge (
     wire [3:0] pec0_evt_out, pec1_evt_out;
     wire       pec0_done, pec1_done;
     wire       pec0_crc_ok, pec1_crc_ok;
+    wire       pec0_stuff_err, pec1_stuff_err;
+    wire       pec0_reflex_err, pec1_reflex_err;
+    wire       pec0_rx_overrun, pec1_rx_overrun;
+    wire       pec0_tx_underrun, pec1_tx_underrun;
 
     always @(posedge clk) begin
         if (disabled) begin
-            pec0_run_reg   <= 1'b0;
-            pec1_run_reg   <= 1'b0;
-            ring_mode      <= 2'b00;
-            host_lane_sel  <= 1'b0;
-            wide_pin_en    <= 1'b0;
-            trig_mode      <= 2'b00;
-            ring_flush     <= 1'b0;
-            status_sel     <= 2'b00;
-            hitless_arm    <= 1'b0;
-            hitless_target <= 2'b00;
+            pec0_run_reg    <= 1'b0;
+            pec1_run_reg    <= 1'b0;
+            ring_mode       <= 2'b00;
+            host_lane_sel   <= 1'b0;
+            wide_pin_en     <= 1'b0;
+            trig_mode       <= 2'b00;
+            ring_flush      <= 1'b0;
+            status_sel      <= 3'b000;
+            slow_host_mode  <= 1'b0;
+            err_clear_pulse <= 1'b0;
+            hitless_arm     <= 1'b0;
+            hitless_target  <= 2'b00;
         end else begin
-            ring_flush <= 1'b0;
+            ring_flush      <= 1'b0;
+            err_clear_pulse <= 1'b0;
 
             if (stop_sync[1]) begin
                 pec0_run_reg <= 1'b0;
@@ -114,7 +158,6 @@ module tt_um_joshua_wireforge (
 
                 if (cmd_valid && cmd_op == 3'd4) begin
                     if (cmd_data[9]) begin
-                        // Arm hitless swap instead of hard-stopping immediately
                         hitless_arm    <= 1'b1;
                         hitless_target <= cmd_data[1:0];
                     end else begin
@@ -129,7 +172,9 @@ module tt_um_joshua_wireforge (
                 end
 
                 if (cmd_valid && cmd_op == 3'd7) begin
-                    status_sel <= cmd_data[1:0];
+                    status_sel      <= cmd_data[2:0];
+                    slow_host_mode  <= cmd_data[3];
+                    err_clear_pulse <= cmd_data[4];
                 end
             end
         end
@@ -139,7 +184,7 @@ module tt_um_joshua_wireforge (
     wire pec1_run = run_safe && pec1_run_reg;
 
     // -------------------------------------------------------------------------
-    // Unified 128-Byte 4-Bank Zero-Copy Ownership-Transfer Ring Fabric
+    // Unified 128-Byte 4-Bank FWFT Zero-Copy Ownership-Transfer Ring Fabric
     // -------------------------------------------------------------------------
     wire [7:0] pec0_tx_data, pec1_tx_data;
     wire       pec0_tx_valid, pec1_tx_valid;
@@ -155,8 +200,6 @@ module tt_um_joshua_wireforge (
     wire [7:0] ring_a_occ;
     wire [6:0] ring_b_occ;
 
-    wire stream_host_active = run_safe && !cfg_mode;
-
     wf_ring_fabric u_ring (
         .clk             (clk),
         .rst             (disabled || ring_flush),
@@ -165,11 +208,11 @@ module tt_um_joshua_wireforge (
         .lane0_slot_mode (pec0_slot_mode),
         .lane1_slot_mode (pec1_slot_mode),
         .host_tx_nibble  (ui_in[3:0]),
-        .host_tx_valid   (stream_host_active && ui_in[4]),
+        .host_tx_valid   (host_tx_valid_eff),
         .host_tx_ready   (host_tx_ready),
         .host_rx_nibble  (host_rx_nibble),
         .host_rx_valid   (host_rx_valid),
-        .host_rx_ready   (stream_host_active && ui_in[5]),
+        .host_rx_ready   (host_rx_ready_eff),
         .cfg_push_en     (cfg_push_en),
         .cfg_push_lane   (cfg_push_lane),
         .cfg_push_byte   (cfg_push_byte),
@@ -195,63 +238,72 @@ module tt_um_joshua_wireforge (
     wire [7:0] pec0_val, pec0_oe;
     wire [7:0] pec1_val, pec1_oe;
 
-    // PEC0 sees uio_in[7:0] directly; PEC1 sees uio_in[7:4] mapped to its local pins[3:0]
     wf_pec #(.WIDE_PINS(1)) u_pec0 (
-        .clk           (clk),
-        .rst           (disabled),
-        .run           (pec0_run),
-        .we_imem       (cmd_valid && (cmd_op == 3'd0)),
-        .w_imem_addr   (cmd_addr[5:0]),
-        .w_imem_data   (cmd_data[19:0]),
-        .we_reflex     (cmd_valid && (cmd_op == 3'd2) && !cmd_addr[4]),
-        .w_reflex_addr (cmd_addr[3:0]),
-        .w_reflex_data (cmd_data[11:0]),
-        .we_cfg        (cmd_valid && (cmd_op == 3'd3) && !cmd_addr[4]),
-        .w_cfg_addr    (cmd_addr[3:0]),
-        .w_cfg_data    (cmd_data[15:0]),
-        .ring_tx_data  (pec0_tx_data),
-        .ring_tx_valid (pec0_tx_valid),
-        .ring_tx_pop   (pec0_tx_pop),
-        .ring_rx_data  (pec0_rx_data),
-        .ring_rx_push  (pec0_rx_push),
-        .ring_rx_ready (pec0_rx_ready),
-        .pin_raw_in    (uio_in),
-        .pin_val       (pec0_val),
-        .pin_oe        (pec0_oe),
-        .peer_evt_in   (pec1_evt_out),
-        .peer_evt_out  (pec0_evt_out),
-        .done          (pec0_done),
-        .crc_ok_out    (pec0_crc_ok),
-        .slot_mode_out (pec0_slot_mode)
+        .clk             (clk),
+        .rst             (disabled),
+        .run             (pec0_run),
+        .err_clear       (err_clear_pulse),
+        .we_imem         (cmd_valid && (cmd_op == 3'd0)),
+        .w_imem_addr     (cmd_addr[5:0]),
+        .w_imem_data     (cmd_data[19:0]),
+        .we_reflex       (cmd_valid && (cmd_op == 3'd2) && !cmd_addr[4]),
+        .w_reflex_addr   (cmd_addr[3:0]),
+        .w_reflex_data   (cmd_data[11:0]),
+        .we_cfg          (cmd_valid && (cmd_op == 3'd3) && !cmd_addr[4]),
+        .w_cfg_addr      (cmd_addr[3:0]),
+        .w_cfg_data      (cmd_data[15:0]),
+        .ring_tx_data    (pec0_tx_data),
+        .ring_tx_valid   (pec0_tx_valid),
+        .ring_tx_pop     (pec0_tx_pop),
+        .ring_rx_data    (pec0_rx_data),
+        .ring_rx_push    (pec0_rx_push),
+        .ring_rx_ready   (pec0_rx_ready),
+        .pin_raw_in      (uio_in),
+        .pin_val         (pec0_val),
+        .pin_oe          (pec0_oe),
+        .peer_evt_in     (pec1_evt_out),
+        .peer_evt_out    (pec0_evt_out),
+        .done            (pec0_done),
+        .crc_ok_out      (pec0_crc_ok),
+        .slot_mode_out   (pec0_slot_mode),
+        .stuff_err_out   (pec0_stuff_err),
+        .reflex_err_out  (pec0_reflex_err),
+        .rx_overrun_out  (pec0_rx_overrun),
+        .tx_underrun_out (pec0_tx_underrun)
     );
 
     wf_pec #(.WIDE_PINS(0)) u_pec1 (
-        .clk           (clk),
-        .rst           (disabled),
-        .run           (pec1_run),
-        .we_imem       (cmd_valid && (cmd_op == 3'd1)),
-        .w_imem_addr   (cmd_addr[5:0]),
-        .w_imem_data   (cmd_data[19:0]),
-        .we_reflex     (cmd_valid && (cmd_op == 3'd2) && cmd_addr[4]),
-        .w_reflex_addr (cmd_addr[3:0]),
-        .w_reflex_data (cmd_data[11:0]),
-        .we_cfg        (cmd_valid && (cmd_op == 3'd3) && cmd_addr[4]),
-        .w_cfg_addr    (cmd_addr[3:0]),
-        .w_cfg_data    (cmd_data[15:0]),
-        .ring_tx_data  (pec1_tx_data),
-        .ring_tx_valid (pec1_tx_valid),
-        .ring_tx_pop   (pec1_tx_pop),
-        .ring_rx_data  (pec1_rx_data),
-        .ring_rx_push  (pec1_rx_push),
-        .ring_rx_ready (pec1_rx_ready),
-        .pin_raw_in    ({4'd0, uio_in[7:4]}),
-        .pin_val       (pec1_val),
-        .pin_oe        (pec1_oe),
-        .peer_evt_in   (pec0_evt_out),
-        .peer_evt_out  (pec1_evt_out),
-        .done          (pec1_done),
-        .crc_ok_out    (pec1_crc_ok),
-        .slot_mode_out (pec1_slot_mode)
+        .clk             (clk),
+        .rst             (disabled),
+        .run             (pec1_run),
+        .err_clear       (err_clear_pulse),
+        .we_imem         (cmd_valid && (cmd_op == 3'd1)),
+        .w_imem_addr     (cmd_addr[5:0]),
+        .w_imem_data     (cmd_data[19:0]),
+        .we_reflex       (cmd_valid && (cmd_op == 3'd2) && cmd_addr[4]),
+        .w_reflex_addr   (cmd_addr[3:0]),
+        .w_reflex_data   (cmd_data[11:0]),
+        .we_cfg          (cmd_valid && (cmd_op == 3'd3) && cmd_addr[4]),
+        .w_cfg_addr      (cmd_addr[3:0]),
+        .w_cfg_data      (cmd_data[15:0]),
+        .ring_tx_data    (pec1_tx_data),
+        .ring_tx_valid   (pec1_tx_valid),
+        .ring_tx_pop     (pec1_tx_pop),
+        .ring_rx_data    (pec1_rx_data),
+        .ring_rx_push    (pec1_rx_push),
+        .ring_rx_ready   (pec1_rx_ready),
+        .pin_raw_in      ({4'd0, uio_in[7:4]}),
+        .pin_val         (pec1_val),
+        .pin_oe          (pec1_oe),
+        .peer_evt_in     (pec0_evt_out),
+        .peer_evt_out    (pec1_evt_out),
+        .done            (pec1_done),
+        .crc_ok_out      (pec1_crc_ok),
+        .slot_mode_out   (pec1_slot_mode),
+        .stuff_err_out   (pec1_stuff_err),
+        .reflex_err_out  (pec1_reflex_err),
+        .rx_overrun_out  (pec1_rx_overrun),
+        .tx_underrun_out (pec1_tx_underrun)
     );
 
     // -------------------------------------------------------------------------
@@ -268,10 +320,6 @@ module tt_um_joshua_wireforge (
 
     // -------------------------------------------------------------------------
     // Safe Pin Ownership Crossbar
-    //   - Default: PEC0 owns uio[3:0], PEC1 owns uio[7:4]
-    //   - wide_pin_en=1: PEC0 owns uio[7:0] (e.g. Quad-SPI on {6,5,2,1} + SCLK on 0)
-    //   - trig_mode!=0:  u_trig owns uio[4] as ACK output (uio[3] is trigger input)
-    //   - !safe (reset / !ena / hard_stop): ALL uio_oe forced to 0 immediately!
     // -------------------------------------------------------------------------
     wire [3:0] raw_out_hi = wide_pin_en ? pec0_val[7:4] : pec1_val[3:0];
     wire [3:0] raw_oe_hi  = wide_pin_en ? (pec0_run ? pec0_oe[7:4] : 4'd0)
@@ -293,18 +341,26 @@ module tt_um_joshua_wireforge (
     assign uio_oe  = safe ? mux_uio_oe  : 8'd0;
 
     // -------------------------------------------------------------------------
-    // Host Output Bus (uo_out)
+    // Host Output Bus (uo_out) + Sticky Telemetry Mux
     // -------------------------------------------------------------------------
+    wire pec0_err_any = pec0_stuff_err | pec0_reflex_err | pec0_rx_overrun | pec0_tx_underrun;
+    wire pec1_err_any = pec1_stuff_err | pec1_reflex_err | pec1_rx_overrun | pec1_tx_underrun;
+
     wire [1:0] status_bits =
-        (status_sel == 2'b00) ? {pec1_done, pec0_done} :
-        (status_sel == 2'b01) ? {pec1_crc_ok, pec0_crc_ok} :
-        (status_sel == 2'b10) ? {trig_ack, (ring_a_occ != 8'd0)} :
-                                {pec1_evt_out[0], pec0_evt_out[0]};
+        (status_sel == 3'b000) ? {pec1_done, pec0_done} :
+        (status_sel == 3'b001) ? {pec1_crc_ok, pec0_crc_ok} :
+        (status_sel == 3'b010) ? {trig_ack, (ring_a_occ != 8'd0) || (ring_b_occ != 7'd0)} :
+        (status_sel == 3'b011) ? {pec1_evt_out[0], pec0_evt_out[0]} :
+        (status_sel == 3'b100) ? {pec1_err_any, pec0_err_any} :
+        (status_sel == 3'b101) ? {pec0_rx_overrun, pec0_tx_underrun} :
+        (status_sel == 3'b110) ? {pec0_stuff_err, pec0_reflex_err} :
+                                 {pec1_stuff_err | pec1_reflex_err, pec1_rx_overrun | pec1_tx_underrun};
 
     assign uo_out = safe ? {status_bits, host_rx_valid, host_tx_ready, host_rx_nibble} : 8'd0;
 
+    wire _unused_ok = &{1'b0, cmd_addr[6], cmd_data[21:20], pec1_val[7:4], pec1_oe[7:4]};
+
 `ifdef FORMAL
-    // Top-level safety invariants proven by unbounded induction
     always @(*) begin
         if (!safe) begin
             assert(uio_oe == 8'd0);
@@ -312,8 +368,8 @@ module tt_um_joshua_wireforge (
             assert(uo_out == 8'd0);
         end
         if (trig_mode != 2'b00 && safe) begin
-            assert(uio_oe[3] == 1'b0); // trigger input is never driven
-            assert(uio_oe[4] == 1'b1); // ACK pin is driven by trigger unit
+            assert(uio_oe[3] == 1'b0);
+            assert(uio_oe[4] == 1'b1);
         end
     end
 `endif
