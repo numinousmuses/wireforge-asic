@@ -22,8 +22,9 @@ class WireForgeRP2350:
 
     # CMD_STATUS (op=7) payload bits:
     #   [2:0] status_sel (0=done, 1=crc_ok, 2=trig/occ, 3=evt0, 4=err_any, 5=p0_ov/un, 6=p0_stf/rfx, 7=p1_err)
-    #   [3]   slow_host_mode (1 = 2-FF edge-detected strobes while ASIC runs at 60+ MHz)
+    #   [3]   slow_host_mode (1 = unified 2-FF phase-aligned edge-detected strobes while ASIC runs at 60+ MHz)
     #   [4]   err_clear (1-cycle clear pulse for sticky error flags)
+    #   [5]   slow_host_we (1 = update slow_host_mode from bit [3]; 0 = preserve existing slow_host_mode)
     STATUS_DONE    = 0
     STATUS_CRC_OK  = 1
     STATUS_OCC     = 2
@@ -49,7 +50,11 @@ class WireForgeRP2350:
             self.tt.clock_project_once()
 
     def init_and_enable_slow_host(self) -> None:
-        """Reset WireForge, enable slow_host_mode via stepped clock, then start full-speed clock."""
+        """Reset WireForge, enable slow_host_mode via stepped clock, then start full-speed clock.
+
+        Note on RP2350: default sys_clk is 150 MHz, which divides cleanly to 50 MHz (150/3).
+        To generate an exact 60 MHz PWM clock on RP2350, set `machine.freq(120_000_000)` first.
+        """
         self.tt.clock_project_stop()
         self.tt.reset_project(True)
         self._set_ui(0)
@@ -57,12 +62,20 @@ class WireForgeRP2350:
         self.tt.reset_project(False)
         self._pulse_step_clk(4)
 
-        # Send 1 stepped command: CMD_STATUS(sel=0, slow_host=1, err_clear=0)
-        cmd = (7 << 29) | (1 << 3)
+        # Send 1 stepped command: CMD_STATUS(sel=0, slow_host_we=1, slow_host=1)
+        cmd = (7 << 29) | (1 << 5) | (1 << 3)
         self._send_cmd_stepped(cmd)
         self._slow_host = True
 
-        # Engage full-speed RP2350 PWM clock (60+ MHz) while host stays slow & glitch-free!
+        # Optional: if running on MicroPython RP2350 and clk_hz == 60 MHz, switch sys_clk to 120 MHz
+        try:
+            import machine  # type: ignore
+            if self.clk_hz == 60_000_000 and machine.freq() == 150_000_000:
+                machine.freq(120_000_000)
+        except Exception:
+            pass
+
+        # Engage full-speed RP2350 PWM clock while host stays slow & glitch-free!
         self.tt.clock_project_PWM(self.clk_hz)
 
     def _send_cmd_stepped(self, word: int) -> None:
@@ -114,8 +127,13 @@ class WireForgeRP2350:
                 self._set_ui(nib)
         self._set_ui(0)
 
-    def pop_bytes(self, count: int, timeout_polls: int = 10_000) -> bytes:
-        """Read `count` bytes from the active ownership ring via 4-bit edge-detected handshakes."""
+    def pop_bytes(self, count: int, timeout_polls: int = 10_000, settle_reads: int = 4) -> bytes:
+        """Read `count` bytes from the active ownership ring via 4-bit edge-detected handshakes.
+
+        `settle_reads` performs dummy output_byte reads after deasserting ui_in[5] so that
+        fast compiled/PIO hosts (or slow bringup clocks) never re-sample uo_out[3:0] before
+        the 2-FF synchronizer + 1-cycle FWFT advance has updated host_rx_nibble.
+        """
         out: List[int] = []
         for _ in range(count):
             nibs = []
@@ -127,16 +145,18 @@ class WireForgeRP2350:
                         break
                 else:
                     raise TimeoutError(f"WireForge RX ring empty after {len(out)} bytes")
-                # Rising-edge pop strobe on ui_in[5]
+                # Rising-edge pop strobe on ui_in[5], then settle >=4 cycles before polling next nibble
                 self._set_ui(0)
                 self._set_ui(1 << 5)
                 self._set_ui(0)
+                for _ in range(settle_reads):
+                    self._get_uo()
             out.append((nibs[0] << 4) | nibs[1])
         return bytes(out)
 
     def read_status(self, sel: int, clear_errors: bool = False) -> int:
         """Select uo_out[7:6] telemetry channel (preserving slow_host_mode) and return 2-bit value."""
-        cmd = (7 << 29) | (int(clear_errors) << 4) | (int(self._slow_host) << 3) | (sel & 7)
+        cmd = (7 << 29) | (int(clear_errors) << 4) | (sel & 7)
         self.send_cmd(cmd)
         return (self._get_uo() >> 6) & 0x3
 

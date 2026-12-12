@@ -206,8 +206,10 @@ def cfg_push_cmd(lane: int, byte: int) -> int:
     return pack_cmd(CMD_PUSH, lane & 1, byte & 0xFF)
 
 
-def status_sel_cmd(sel: int, slow_host: bool = False, err_clear: bool = False) -> int:
-    val = (sel & 7) | (int(slow_host) << 3) | (int(err_clear) << 4)
+def status_sel_cmd(sel: int, slow_host: Optional[bool] = None, err_clear: bool = False) -> int:
+    val = (sel & 7) | (int(err_clear) << 4)
+    if slow_host is not None:
+        val |= (1 << 5) | (int(slow_host) << 3)
     return pack_cmd(CMD_STATUS, 0, val)
 
 

@@ -4,22 +4,22 @@
     {
       "demo": "10BASE-T Ethernet -> WS2812B LED Strip (Zero-Copy Bridge)",
       "passed": true,
-      "detail": "PASS: ETH->WS2812B zero-copy bridge (14B hdr stripped, CRC32=OK, 3 RGB LEDs exact, T0H=400-400ns T1H=800-800ns, 0 host bytes)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo1_eth_ws2812b_pn8s3jpp/tb.sv:822: $finish called at 145695000 (1ps)"
+      "detail": "PASS: ETH->WS2812B zero-copy bridge (14B hdr stripped, CRC32=OK, 3 RGB LEDs exact, T0H=400-400ns T1H=800-800ns, 0 host bytes)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo1_eth_ws2812b_d1lsbfee/tb.sv:822: $finish called at 145695000 (1ps)"
     },
     {
       "demo": "Nintendo GameCube/N64 Joybus -> UART Zero-Copy Bridge",
       "passed": true,
-      "detail": "PASS: Nintendo Joybus (poll=0x01) -> 10 Mbaud UART zero-copy bridge decoded [90 30 40 E0] (0 host bytes)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo2_joybus_uart_gguaolpj/tb.sv:245: $finish called at 223355000 (1ps)"
+      "detail": "PASS: Nintendo Joybus (poll=0x01) -> 10 Mbaud UART zero-copy bridge decoded [90 30 40 E0] (0 host bytes)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo2_joybus_uart__eeovq6m/tb.sv:245: $finish called at 223355000 (1ps)"
     },
     {
       "demo": "Wire-Speed ASIC-to-ASIC Protocol Fuzzer & Fault Injector",
       "passed": true,
-      "detail": "PASS: ASIC-to-ASIC Fuzzer 4/4 exact: Clean(90) -> CRC_Fault(10) -> Manch_Glitch(50) -> Recovery(90)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo3_fuzzer_kwoimtxy/tb.sv:396: $finish called at 95740000 (1ps)"
+      "detail": "PASS: ASIC-to-ASIC Fuzzer 4/4 exact: Clean(90) -> CRC_Fault(10) -> Manch_Glitch(50) -> Recovery(90)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo3_fuzzer_drbtqiyg/tb.sv:396: $finish called at 95740000 (1ps)"
     },
     {
       "demo": "Hitless Live Role Morphing (Passive Sniffer -> Active Responder)",
       "passed": true,
-      "detail": "PASS: Hitless role morph (Sniffer->Responder): sniffed [11 22 A5], atomic handoff=1 clk (10 ns), 0 contention, active reply [CA FE]!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo4_hitless_1kx2o_ej/tb.sv:234: $finish called at 11340000 (1ps)"
+      "detail": "PASS: Hitless role morph (Sniffer->Responder): sniffed [11 22 A5], atomic handoff=1 clk (10 ns), 0 contention, active reply [CA FE]!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo4_hitless_nkoxv0ec/tb.sv:234: $finish called at 11340000 (1ps)"
     }
   ]
 }

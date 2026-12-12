@@ -29,16 +29,12 @@ module wf_trigger (
         end
     end
 
+    // No synchronous rst on negedge FF: avoids half-cycle rst->negedge setup path;
+    // sync_neg_clean is synchronously reset on posedge clk and ack_out is gated off by mode/safe.
     always @(negedge clk) begin
-        if (rst) begin
-            sync_neg_meta <= 1'b0;
-        end else begin
-            sync_neg_meta <= trig_in;
-        end
+        sync_neg_meta <= trig_in;
     end
 
-    // Dual-edge mode merges posedge-sampled and negedge-sampled paths cleanly
-    // on posedge-aligned registers to preserve synchronous downstream timing.
     wire dual_edge_ack = sync_pos[1] | sync_neg_clean;
 
     assign ack_out = (mode == 2'b01) ? sync_pos[1] :

@@ -2,8 +2,13 @@
   "//": "Tiny Tapeout IHP SG13CMOS5L configuration — multi-corner timing closure targeting >=60 MHz (16.6 ns)",
   "PL_TARGET_DENSITY_PCT": 60,
   "CLOCK_PERIOD": 16.6,
-  "SYNTH_STRATEGY": "DELAY 4",
+  "SYNTH_STRATEGY": "DELAY 2",
+  "EXTRA_EXCLUDED_CELLS": [
+    "sg13cmos5l_IOPad*"
+  ],
   "MAX_FANOUT_CONSTRAINT": 16,
+  "PL_TIMING_DRIVEN": true,
+  "DESIGN_REPAIR_REMOVE_BUFFERS": true,
   "RSZ_CORNERS": [
     "nom_slow_1p08V_125C",
     "nom_typ_1p20V_25C",

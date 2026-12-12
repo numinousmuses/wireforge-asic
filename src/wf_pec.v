@@ -286,7 +286,26 @@ module wf_pec #(
     wire wait_stalled  = (op == 4'd1) && !wait_met;
     wire rfx_wait_cdr  = (op == 4'd8) && imm[10] && !cdr_mid_tick;
 
-    wire stalled  = wait_stalled || dup_stalled || out_stalled || ring_stalled;
+    // Interlock when +1-clk pipelined DUPLEX sample (dup_pend_valid) is committing
+    // isr/isr_cnt/crc_reg on this cycle and the next instruction accesses those regs.
+    // Standard DUPLEX LAUNCH(crc=0) streaming has ZERO conflict and ZERO bubbles!
+    wire dup_pend_writes_crc = dup_pend_crc && (dup_pend_width == 2'd0);
+    wire next_uses_crc = (op == 4'd11) ||
+                         (op == 4'd2 && imm[1]) ||
+                         (op == 4'd3 && imm[1]) ||
+                         (op == 4'd4 && !imm[10] && imm[6]) ||
+                         (op == 4'd8 && imm[8]) ||
+                         (op == 4'd0 && imm[10:6] == 5'd16) ||
+                         (op == 4'd7 && (imm[7:5] == 3'd5 || imm[7:5] == 3'd6));
+    wire next_uses_isr = (op == 4'd3) ||
+                         (op == 4'd8) ||
+                         (op == 4'd13) ||
+                         (op == 4'd5 && (imm[2:0] == 3'd2 || imm[2:0] == 3'd3 || imm[2:0] == 3'd5)) ||
+                         (op == 4'd7 && (imm[10:8] == 3'd1 || imm[7:5] == 3'd1)) ||
+                         (op == 4'd0 && (imm[10:6] == 5'd14 || imm[10:6] == 5'd18 || imm[10:6] == 5'd22));
+    wire dup_pend_conflict = dup_pend_valid && (next_uses_isr || (dup_pend_writes_crc && next_uses_crc));
+
+    wire stalled  = wait_stalled || dup_stalled || out_stalled || ring_stalled || dup_pend_conflict;
     wire can_exec = run && !done && (delay_cnt == 11'd0) && !stalled;
 
     // -------------------------------------------------------------------------
@@ -376,11 +395,10 @@ module wf_pec #(
     wire [7:0] crc_raw_byte = cfg_crc_lsb ? crc_reg[7:0] : crc_msb_raw;
     wire [7:0] crc_byte_out = imm[3] ? ~crc_raw_byte : crc_raw_byte;
 
-    // Next PC computation (drives zero-latency ir <= imem[next_pc] prefetch!)
+    // Next PC computation (can_exec factored out to FF enable, pulling stalls off imem mux!)
     wire [5:0] pc_plus1  = pc + 6'd1;
     wire [5:0] pc_minus1 = pc - 6'd1;
-    wire [5:0] next_pc =
-        !can_exec ? pc :
+    wire [5:0] exec_next_pc =
         (op == 4'd0)  ? (jmp_taken ? imm[5:0] : pc_plus1) :
         (op == 4'd4)  ? (imm[7] ? pc_minus1 : pc_plus1) :
         (op == 4'd8)  ? ((rfx_wait_cdr || (imm[6] && !rfx_should_exit)) ? pc : pc_plus1) :
@@ -528,6 +546,14 @@ module wf_pec #(
                     ir <= (init_pc_next < 6'd48) ? imem[init_pc_next] : 20'hF0000;
                 was_running <= 1'b0;
 
+                // Clear sticky telemetry flags if requested by host (works while stopped too!)
+                if (err_clear) begin
+                    stuff_err   <= 1'b0;
+                    reflex_err  <= 1'b0;
+                    rx_overrun  <= 1'b0;
+                    tx_underrun <= 1'b0;
+                end
+
                 delay_cnt      <= 11'd0;
                 osr            <= 8'd0;
                 osr_cnt        <= 4'd0;
@@ -541,10 +567,6 @@ module wf_pec #(
                 prev_rx_bit    <= 1'b0;
                 crc_reg        <= cfg_crc_seed;
                 crc_ok         <= 1'b0;
-                reflex_err     <= 1'b0;
-                stuff_err      <= 1'b0;
-                rx_overrun     <= 1'b0;
-                tx_underrun    <= 1'b0;
                 match_flag     <= 1'b0;
                 cdr_cnt        <= 12'd0;
                 nrzi_level     <= 1'b1;
@@ -584,13 +606,14 @@ module wf_pec #(
                         crc_reg <= crc_step(crc_reg, dup_samp_rxbit, cfg_crc_poly, cfg_crc_width, cfg_crc_lsb);
                 end
 
-                // Always advance PC & zero-latency pre-fetch next instruction into ir!
-                pc <= next_pc;
-                ir <= (next_pc < 6'd48) ? imem[next_pc] : 20'hF0000;
-
                 if (delay_cnt != 11'd0) begin
                     delay_cnt <= delay_cnt - 11'd1;
                 end else if (can_exec) begin
+                    // Advance PC & zero-latency pre-fetch next instruction ONLY when executing
+                    // (keeps stalls/waits/delay_cnt completely off the 48x20 imem mux!)
+                    pc <= exec_next_pc;
+                    ir <= (exec_next_pc < 6'd48) ? imem[exec_next_pc] : 20'hF0000;
+
                     if (side_en)
                         pin_val[cfg_side_pin] <= side_val;
 
@@ -919,7 +942,7 @@ module wf_pec #(
                                 3'd2: cfg_cdr_edge_en <= imm[0];
                                 3'd3: cfg_stuff_k     <= imm[2:0];
                                 3'd4: cfg_side_pin    <= imm[2:0];
-                                3'd5: cfg_slot_mode   <= imm[1:0];
+                                3'd5: if (imm[1:0] != 2'b11) cfg_slot_mode <= imm[1:0];
                                 3'd6: cfg_dup_delay   <= imm[0];
                                 default: ;
                             endcase

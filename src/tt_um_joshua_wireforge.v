@@ -13,9 +13,9 @@
 //      zero-copy hardware protocol bridge (PEC0 <-> PEC1 with zero host CPU!).
 //   3. Zero-latency instruction prefetch + Single-cycle Direct Reflex Table + generic
 //      32-bit CRC/LFSR + bit-stuffer/unstuffer + edge-realigned digital CDR +
-//      pipelined DUPLEX MISO capture + sticky hardware error telemetry per core.
-//   4. 4-bit nibble command port (9 clocks/cmd fast sync OR 2-FF slow-host RP2350 mode)
-//      + independent multi-mode hardware trigger reflex (2-FF async, dual-edge, or 1-cycle).
+//      pipelined DUPLEX MISO capture with hazard interlock + sticky hardware telemetry.
+//   4. 4-bit nibble command port (9 clocks/cmd fast sync OR unified 2-FF phase-aligned
+//      slow-host RP2350 mode) + independent multi-mode hardware trigger reflex.
 module tt_um_joshua_wireforge (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
@@ -29,75 +29,81 @@ module tt_um_joshua_wireforge (
     wire disabled = !rst_n || !ena;
 
     // -------------------------------------------------------------------------
-    // Async Hardware Stop Safety Inhibit (immediate tri-state, 2-FF synced release)
+    // Async-Assert, Sync-Deassert Core Reset Synchronizer + Async Hard-Stop
+    // Decouples internal core reset from external rst_n input delay (3.32 ns)!
     // -------------------------------------------------------------------------
+    (* async_reg = "true" *) reg rst_core;
+    always @(posedge clk or posedge disabled) begin
+        if (disabled) rst_core <= 1'b1;
+        else          rst_core <= 1'b0;
+    end
+
     wire inhibit = disabled || ui_in[7];
     (* async_reg = "true" *) reg [1:0] stop_sync;
     always @(posedge clk or posedge inhibit) begin
         if (inhibit) stop_sync <= 2'b11;
         else         stop_sync <= {stop_sync[0], 1'b0};
     end
-    // Dedicated low-fanout output safety gate (decouples rst_n I/O paths from internal FF reset tree!)
+
+    // Dedicated low-fanout output safety gate (0-cycle async kill-switch on 24 pins)
     wire safe     = rst_n && ena && !ui_in[7] && !stop_sync[1];
-    wire run_safe = !disabled && !stop_sync[1];
+    wire run_safe = !rst_core && !stop_sync[1];
 
     // -------------------------------------------------------------------------
-    // 4-bit High-Speed Nibble Command Loader (ui_in[6] = cfg_mode)
+    // Unified Phase-Aligned 2-FF Host Input Bank for slow_host_mode (ui_in[6:0])
+    // Eliminates ALL bit-skew between cfg_mode (ui[6]), strobes (ui[5:4]), and
+    // nibbles (ui[3:0]) when driven asynchronously by an RP2350 demo board!
     // -------------------------------------------------------------------------
-    wire        cfg_mode = ui_in[6];
+    reg slow_host_mode;
+    (* async_reg = "true" *) reg [6:0] ui_meta;
+    reg [6:0] ui_sync;
+    reg [2:0] ui_prev; // tracks previous ui_sync[6:4] for edge & cfg-exit qualification
+
+    always @(posedge clk) begin
+        if (rst_core) begin
+            ui_meta <= 7'd0;
+            ui_sync <= 7'd0;
+            ui_prev <= 3'd0;
+        end else begin
+            ui_meta <= ui_in[6:0];
+            ui_sync <= ui_meta;
+            ui_prev <= ui_sync[6:4];
+        end
+    end
+
+    // Aligned effective config & host streaming control signals
+    wire       cfg_mode_eff   = slow_host_mode ? ui_sync[6] : ui_in[6];
+    wire [3:0] nibble_eff     = slow_host_mode ? ui_sync[3:0] : ui_in[3:0];
+    wire       cfg_strobe_eff = slow_host_mode ? (ui_sync[6] && ui_prev[2] && ui_sync[4] && !ui_prev[0]) : ui_in[4];
+    wire       cfg_commit_eff = slow_host_mode ? (ui_sync[6] && ui_prev[2] && ui_sync[5] && !ui_prev[1]) : ui_in[5];
+
+    wire       stream_active_fast = run_safe && !ui_in[6];
+    wire       stream_active_slow = run_safe && !ui_sync[6] && !ui_prev[2];
+    wire       host_tx_valid_eff  = slow_host_mode ? (stream_active_slow && ui_sync[4] && !ui_prev[0])
+                                                   : (stream_active_fast && ui_in[4]);
+    wire       host_rx_ready_eff  = slow_host_mode ? (stream_active_slow && ui_sync[5] && !ui_prev[1])
+                                                   : (stream_active_fast && ui_in[5]);
+
+    // -------------------------------------------------------------------------
+    // 4-bit High-Speed Nibble Command Loader
+    // -------------------------------------------------------------------------
     wire        cmd_valid;
     wire [2:0]  cmd_op;
     wire [6:0]  cmd_addr;
     wire [21:0] cmd_data;
 
-    reg         slow_host_mode; // cmd_op=7, cmd_data[3]: 1=2-FF edge-detected RP2350 host mode
-
     wf_cfg_port u_cfg (
-        .clk            (clk),
-        .rst            (disabled),
-        .cfg_mode       (cfg_mode),
-        .slow_host_mode (slow_host_mode),
-        .nibble_in      (ui_in[3:0]),
-        .strobe         (ui_in[4]),
-        .commit         (ui_in[5]),
-        .cmd_valid      (cmd_valid),
-        .cmd_op         (cmd_op),
-        .cmd_addr       (cmd_addr),
-        .cmd_data       (cmd_data)
+        .clk       (clk),
+        .rst       (rst_core),
+        .cfg_mode  (cfg_mode_eff),
+        .nibble_in (nibble_eff),
+        .strobe    (cfg_strobe_eff),
+        .commit    (cfg_commit_eff),
+        .cmd_valid (cmd_valid),
+        .cmd_op    (cmd_op),
+        .cmd_addr  (cmd_addr),
+        .cmd_data  (cmd_data)
     );
-
-    // -------------------------------------------------------------------------
-    // Optional Slow-Host 2-FF Synchronizers for Streaming Strobe / Pop (ui_in[4:5])
-    // -------------------------------------------------------------------------
-    (* async_reg = "true" *) reg host_tx_meta, host_rx_meta;
-    reg host_tx_sync, host_tx_prev;
-    reg host_rx_sync, host_rx_prev;
-
-    wire stream_host_active = run_safe && !cfg_mode;
-
-    always @(posedge clk) begin
-        if (disabled) begin
-            host_tx_meta <= 1'b0;
-            host_tx_sync <= 1'b0;
-            host_tx_prev <= 1'b0;
-            host_rx_meta <= 1'b0;
-            host_rx_sync <= 1'b0;
-            host_rx_prev <= 1'b0;
-        end else begin
-            host_tx_meta <= stream_host_active && ui_in[4];
-            host_tx_sync <= host_tx_meta;
-            host_tx_prev <= host_tx_sync;
-
-            host_rx_meta <= stream_host_active && ui_in[5];
-            host_rx_sync <= host_rx_meta;
-            host_rx_prev <= host_rx_sync;
-        end
-    end
-
-    wire host_tx_valid_eff = slow_host_mode ? (stream_host_active && host_tx_sync && !host_tx_prev)
-                                            : (stream_host_active && ui_in[4]);
-    wire host_rx_ready_eff = slow_host_mode ? (stream_host_active && host_rx_sync && !host_rx_prev)
-                                            : (stream_host_active && ui_in[5]);
 
     // -------------------------------------------------------------------------
     // Global Control Registers
@@ -126,8 +132,11 @@ module tt_um_joshua_wireforge (
     wire       pec0_rx_overrun, pec1_rx_overrun;
     wire       pec0_tx_underrun, pec1_tx_underrun;
 
+    wire pec0_run = run_safe && pec0_run_reg;
+    wire pec1_run = run_safe && pec1_run_reg;
+
     always @(posedge clk) begin
-        if (disabled) begin
+        if (rst_core) begin
             pec0_run_reg    <= 1'b0;
             pec1_run_reg    <= 1'b0;
             ring_mode       <= 2'b00;
@@ -149,8 +158,9 @@ module tt_um_joshua_wireforge (
                 pec1_run_reg <= 1'b0;
                 hitless_arm  <= 1'b0;
             end else begin
-                // Atomic hitless role swap on EVENT[3] or DONE boundary
-                if (hitless_arm && (pec0_evt_out[3] || pec1_evt_out[3] || pec0_done || pec1_done)) begin
+                // Atomic hitless role swap on ACTIVE core's EVENT[3] or DONE boundary
+                if (hitless_arm && ((pec0_run && (pec0_evt_out[3] || pec0_done)) ||
+                                    (pec1_run && (pec1_evt_out[3] || pec1_done)))) begin
                     pec0_run_reg <= hitless_target[0];
                     pec1_run_reg <= hitless_target[1];
                     hitless_arm  <= 1'b0;
@@ -173,15 +183,14 @@ module tt_um_joshua_wireforge (
 
                 if (cmd_valid && cmd_op == 3'd7) begin
                     status_sel      <= cmd_data[2:0];
-                    slow_host_mode  <= cmd_data[3];
+                    // Explicit write-enable bit [5] prevents accidental slow_host_mode clobber!
+                    if (cmd_data[5])
+                        slow_host_mode <= cmd_data[3];
                     err_clear_pulse <= cmd_data[4];
                 end
             end
         end
     end
-
-    wire pec0_run = run_safe && pec0_run_reg;
-    wire pec1_run = run_safe && pec1_run_reg;
 
     // -------------------------------------------------------------------------
     // Unified 128-Byte 4-Bank FWFT Zero-Copy Ownership-Transfer Ring Fabric
@@ -202,12 +211,12 @@ module tt_um_joshua_wireforge (
 
     wf_ring_fabric u_ring (
         .clk             (clk),
-        .rst             (disabled || ring_flush),
+        .rst             (rst_core || ring_flush),
         .ring_mode       (ring_mode),
         .host_lane_sel   (host_lane_sel),
         .lane0_slot_mode (pec0_slot_mode),
         .lane1_slot_mode (pec1_slot_mode),
-        .host_tx_nibble  (ui_in[3:0]),
+        .host_tx_nibble  (nibble_eff),
         .host_tx_valid   (host_tx_valid_eff),
         .host_tx_ready   (host_tx_ready),
         .host_rx_nibble  (host_rx_nibble),
@@ -240,7 +249,7 @@ module tt_um_joshua_wireforge (
 
     wf_pec #(.WIDE_PINS(1)) u_pec0 (
         .clk             (clk),
-        .rst             (disabled),
+        .rst             (rst_core),
         .run             (pec0_run),
         .err_clear       (err_clear_pulse),
         .we_imem         (cmd_valid && (cmd_op == 3'd0)),
@@ -274,7 +283,7 @@ module tt_um_joshua_wireforge (
 
     wf_pec #(.WIDE_PINS(0)) u_pec1 (
         .clk             (clk),
-        .rst             (disabled),
+        .rst             (rst_core),
         .run             (pec1_run),
         .err_clear       (err_clear_pulse),
         .we_imem         (cmd_valid && (cmd_op == 3'd1)),
@@ -312,7 +321,7 @@ module tt_um_joshua_wireforge (
     wire trig_ack;
     wf_trigger u_trig (
         .clk     (clk),
-        .rst     (!safe || (trig_mode == 2'b00)),
+        .rst     (!run_safe || (trig_mode == 2'b00)),
         .mode    (trig_mode),
         .trig_in (uio_in[3]),
         .ack_out (trig_ack)

@@ -159,6 +159,8 @@ async def test_slow_host_and_telemetry_pins_only(dut):
             await ClockCycles(dut.clk, 3)
         dut.ui_in.value = (1 << 6) | (1 << 5)
         await ClockCycles(dut.clk, 6)
+        dut.ui_in.value = (1 << 6)  # drop commit before dropping cfg_mode
+        await ClockCycles(dut.clk, 3)
         dut.ui_in.value = 0
         await ClockCycles(dut.clk, 3)
 
@@ -173,18 +175,18 @@ async def test_slow_host_and_telemetry_pins_only(dut):
     await send_cmd_slow(a.global_ctrl_cmd(pec0_run=True, ring_mode=a.RING_UNIFIED_128, ring_flush=True))
     await ClockCycles(dut.clk, 10)
 
-    # Read status_sel=0 (done) -> pec0_done (uo_out[6]) == 1
-    await send_cmd_slow(a.status_sel_cmd(0, slow_host=True))
+    # Read status_sel=0 (done) WITHOUT passing slow_host -> verifies slow_host_mode is preserved!
+    await send_cmd_slow(a.status_sel_cmd(0))
     await Timer(1, unit="ns")
     assert ((int(dut.uo_out.value) >> 6) & 1) == 1, f"Expected pec0_done=1, got uo={int(dut.uo_out.value):02x}"
 
     # Read status_sel=5 ({rx_overrun, tx_underrun}) -> tx_underrun (uo_out[6]) == 1
-    await send_cmd_slow(a.status_sel_cmd(5, slow_host=True))
+    await send_cmd_slow(a.status_sel_cmd(5))
     await Timer(1, unit="ns")
     assert ((int(dut.uo_out.value) >> 6) & 3) == 1, f"Expected tx_underrun=1, got uo={int(dut.uo_out.value):02x}"
 
     # Clear sticky errors with err_clear=True -> must return to 0!
-    await send_cmd_slow(a.status_sel_cmd(5, slow_host=True, err_clear=True))
+    await send_cmd_slow(a.status_sel_cmd(5, err_clear=True))
     await ClockCycles(dut.clk, 2)
     await Timer(1, unit="ns")
     assert ((int(dut.uo_out.value) >> 6) & 3) == 0, f"Expected errors cleared, got uo={int(dut.uo_out.value):02x}"
