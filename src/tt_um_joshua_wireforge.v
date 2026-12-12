@@ -201,6 +201,7 @@ module tt_um_joshua_wireforge (
     wire [7:0] pec0_rx_data, pec1_rx_data;
     wire       pec0_rx_push, pec1_rx_push;
     wire       pec0_rx_ready, pec1_rx_ready;
+    wire       pec0_rx_almost_full, pec1_rx_almost_full;
     wire [1:0] pec0_slot_mode, pec1_slot_mode;
 
     wire [3:0] host_rx_nibble;
@@ -228,15 +229,17 @@ module tt_um_joshua_wireforge (
         .pec0_tx_data    (pec0_tx_data),
         .pec0_tx_valid   (pec0_tx_valid),
         .pec0_tx_pop     (pec0_tx_pop),
-        .pec0_rx_data    (pec0_rx_data),
-        .pec0_rx_push    (pec0_rx_push),
-        .pec0_rx_ready   (pec0_rx_ready),
-        .pec1_tx_data    (pec1_tx_data),
-        .pec1_tx_valid   (pec1_tx_valid),
-        .pec1_tx_pop     (pec1_tx_pop),
-        .pec1_rx_data    (pec1_rx_data),
-        .pec1_rx_push    (pec1_rx_push),
-        .pec1_rx_ready   (pec1_rx_ready),
+        .pec0_rx_data        (pec0_rx_data),
+        .pec0_rx_push        (pec0_rx_push),
+        .pec0_rx_ready       (pec0_rx_ready),
+        .pec0_rx_almost_full (pec0_rx_almost_full),
+        .pec1_tx_data        (pec1_tx_data),
+        .pec1_tx_valid       (pec1_tx_valid),
+        .pec1_tx_pop         (pec1_tx_pop),
+        .pec1_rx_data        (pec1_rx_data),
+        .pec1_rx_push        (pec1_rx_push),
+        .pec1_rx_ready       (pec1_rx_ready),
+        .pec1_rx_almost_full (pec1_rx_almost_full),
         .ring_a_occ      (ring_a_occ),
         .ring_b_occ      (ring_b_occ)
     );
@@ -264,9 +267,10 @@ module tt_um_joshua_wireforge (
         .ring_tx_data    (pec0_tx_data),
         .ring_tx_valid   (pec0_tx_valid),
         .ring_tx_pop     (pec0_tx_pop),
-        .ring_rx_data    (pec0_rx_data),
-        .ring_rx_push    (pec0_rx_push),
-        .ring_rx_ready   (pec0_rx_ready),
+        .ring_rx_data        (pec0_rx_data),
+        .ring_rx_push        (pec0_rx_push),
+        .ring_rx_ready       (pec0_rx_ready),
+        .ring_rx_almost_full (pec0_rx_almost_full),
         .pin_raw_in      (uio_in),
         .pin_val         (pec0_val),
         .pin_oe          (pec0_oe),
@@ -298,9 +302,10 @@ module tt_um_joshua_wireforge (
         .ring_tx_data    (pec1_tx_data),
         .ring_tx_valid   (pec1_tx_valid),
         .ring_tx_pop     (pec1_tx_pop),
-        .ring_rx_data    (pec1_rx_data),
-        .ring_rx_push    (pec1_rx_push),
-        .ring_rx_ready   (pec1_rx_ready),
+        .ring_rx_data        (pec1_rx_data),
+        .ring_rx_push        (pec1_rx_push),
+        .ring_rx_ready       (pec1_rx_ready),
+        .ring_rx_almost_full (pec1_rx_almost_full),
         .pin_raw_in      ({4'd0, uio_in[7:4]}),
         .pin_val         (pec1_val),
         .pin_oe          (pec1_oe),

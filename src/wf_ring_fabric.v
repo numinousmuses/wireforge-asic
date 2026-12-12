@@ -50,6 +50,7 @@ module wf_ring_fabric (
     input  wire [7:0] pec0_rx_data,
     input  wire       pec0_rx_push,
     output wire       pec0_rx_ready,
+    output wire       pec0_rx_almost_full,
 
     // PEC1 ring interface
     output wire [7:0] pec1_tx_data,
@@ -58,6 +59,7 @@ module wf_ring_fabric (
     input  wire [7:0] pec1_rx_data,
     input  wire       pec1_rx_push,
     output wire       pec1_rx_ready,
+    output wire       pec1_rx_almost_full,
 
     // Status counters for verification / host monitoring
     output wire [7:0] ring_a_occ,
@@ -223,6 +225,24 @@ module wf_ring_fabric (
     assign pec1_rx_ready = (ring_mode == 2'b00 || bridge_0to1) ? 1'b0 :
                            (pec1_is_rxonly ? !b_full : b_inflight);
 
+    // Almost-full lookahead (exactly 1 RX slot remaining) so PEC's registered
+    // ring_rx_push streams at full 1 byte/clock back-to-back without false overruns!
+    wire [7:0] a_alloc_p1    = adv_a(a_alloc, unified_128);
+    wire [7:0] a_complete_p1 = adv_a(a_complete, unified_128);
+    wire [6:0] b_alloc_p1    = adv_b(b_alloc);
+    wire [6:0] b_complete_p1 = adv_b(b_complete);
+
+    wire a_almost_full = unified_128
+        ? ((a_alloc_p1[7] != a_reclaim[7]) && (a_alloc_p1[6:0] == a_reclaim[6:0]))
+        : ((a_alloc_p1[6] != a_reclaim[6]) && (a_alloc_p1[5:0] == a_reclaim[5:0]));
+    wire b_almost_full = (b_alloc_p1[6] != b_reclaim[6]) && (b_alloc_p1[5:0] == b_reclaim[5:0]);
+    wire a_one_inflight = unified_128 ? (a_complete_p1 == a_issue) : (a_complete_p1[6:0] == a_issue[6:0]);
+    wire b_one_inflight = (b_complete_p1 == b_issue);
+
+    assign pec0_rx_almost_full = pec0_is_rxonly ? a_almost_full : a_one_inflight;
+    assign pec1_rx_almost_full = (ring_mode == 2'b00 || bridge_0to1) ? 1'b1 :
+                                 (pec1_is_rxonly ? b_almost_full : b_one_inflight);
+
     // -------------------------------------------------------------------------
     // Multi-Bank Write Arbitration (4 Independent Single-Write-Port Banks!)
     // Priority per bank:
@@ -350,10 +370,47 @@ module wf_ring_fabric (
                           (b_tx_only && pec1_tx_pop && b_tx_avail) ||
                           (bridge_bi && pec0_tx_pop && b_tx_avail);
 
-    wire [6:0] a_issue_next_phys   = a_issue_adv   ? a_issue_p1_phys   : a_issue_phys;
-    wire [6:0] a_reclaim_next_phys = a_reclaim_adv ? a_reclaim_p1_phys : a_reclaim_phys;
-    wire [6:0] b_issue_next_phys   = b_issue_adv   ? b_issue_p1_phys   : b_issue_phys;
-    wire [6:0] b_reclaim_next_phys = b_reclaim_adv ? b_reclaim_p1_phys : b_reclaim_phys;
+    // Pre-compute stay vs advance FWFT bypass candidates in parallel so pec*_tx_pop /
+    // host_rx_pop only drive a single final 2:1 mux at the FF D pins!
+    wire [7:0] a_issue_stay_val =
+        (w_pec0_en && (w_pec0_addr == a_issue_phys)) ? w_pec0_data :
+        (w_host_en && !w_host_on_b && (w_host_addr == a_issue_phys)) ? w_host_data :
+        a_issue_q;
+    wire [7:0] a_issue_adv_val =
+        (w_pec0_en && (w_pec0_addr == a_issue_p1_phys)) ? w_pec0_data :
+        (w_host_en && !w_host_on_b && (w_host_addr == a_issue_p1_phys)) ? w_host_data :
+        (skid_valid && (skid_addr == a_issue_p1_phys)) ? skid_data :
+        a_issue_p1_bank;
+
+    wire [7:0] a_reclaim_stay_val =
+        (w_pec0_en && (w_pec0_addr == a_reclaim_phys)) ? w_pec0_data :
+        (w_host_en && !w_host_on_b && (w_host_addr == a_reclaim_phys)) ? w_host_data :
+        a_reclaim_q;
+    wire [7:0] a_reclaim_adv_val =
+        (w_pec0_en && (w_pec0_addr == a_reclaim_p1_phys)) ? w_pec0_data :
+        (w_host_en && !w_host_on_b && (w_host_addr == a_reclaim_p1_phys)) ? w_host_data :
+        (skid_valid && (skid_addr == a_reclaim_p1_phys)) ? skid_data :
+        a_reclaim_p1_bank;
+
+    wire [7:0] b_issue_stay_val =
+        (w_pec1_en && (w_pec1_addr == b_issue_phys)) ? w_pec1_data :
+        (w_host_en && w_host_on_b && (w_host_addr == b_issue_phys)) ? w_host_data :
+        b_issue_q;
+    wire [7:0] b_issue_adv_val =
+        (w_pec1_en && (w_pec1_addr == b_issue_p1_phys)) ? w_pec1_data :
+        (w_host_en && w_host_on_b && (w_host_addr == b_issue_p1_phys)) ? w_host_data :
+        (skid_valid && (skid_addr == b_issue_p1_phys)) ? skid_data :
+        b_issue_p1_bank;
+
+    wire [7:0] b_reclaim_stay_val =
+        (w_pec1_en && (w_pec1_addr == b_reclaim_phys)) ? w_pec1_data :
+        (w_host_en && w_host_on_b && (w_host_addr == b_reclaim_phys)) ? w_host_data :
+        b_reclaim_q;
+    wire [7:0] b_reclaim_adv_val =
+        (w_pec1_en && (w_pec1_addr == b_reclaim_p1_phys)) ? w_pec1_data :
+        (w_host_en && w_host_on_b && (w_host_addr == b_reclaim_p1_phys)) ? w_host_data :
+        (skid_valid && (skid_addr == b_reclaim_p1_phys)) ? skid_data :
+        b_reclaim_p1_bank;
 
     // Dedicated bank storage block (no rst fanout into 1,024 bank FFs!)
     always @(posedge clk) begin
@@ -406,34 +463,11 @@ module wf_ring_fabric (
                 skid_valid <= 1'b0;
             end
 
-            // FWFT head prefetch updates (write-bypass > skid > bank)
-            if (w_pec0_en && (w_pec0_addr == a_issue_next_phys))
-                a_issue_q <= w_pec0_data;
-            else if (w_host_en && !w_host_on_b && (w_host_addr == a_issue_next_phys))
-                a_issue_q <= w_host_data;
-            else if (a_issue_adv)
-                a_issue_q <= (skid_valid && (skid_addr == a_issue_p1_phys)) ? skid_data : a_issue_p1_bank;
-
-            if (w_pec0_en && (w_pec0_addr == a_reclaim_next_phys))
-                a_reclaim_q <= w_pec0_data;
-            else if (w_host_en && !w_host_on_b && (w_host_addr == a_reclaim_next_phys))
-                a_reclaim_q <= w_host_data;
-            else if (a_reclaim_adv)
-                a_reclaim_q <= (skid_valid && (skid_addr == a_reclaim_p1_phys)) ? skid_data : a_reclaim_p1_bank;
-
-            if (w_pec1_en && (w_pec1_addr == b_issue_next_phys))
-                b_issue_q <= w_pec1_data;
-            else if (w_host_en && w_host_on_b && (w_host_addr == b_issue_next_phys))
-                b_issue_q <= w_host_data;
-            else if (b_issue_adv)
-                b_issue_q <= (skid_valid && (skid_addr == b_issue_p1_phys)) ? skid_data : b_issue_p1_bank;
-
-            if (w_pec1_en && (w_pec1_addr == b_reclaim_next_phys))
-                b_reclaim_q <= w_pec1_data;
-            else if (w_host_en && w_host_on_b && (w_host_addr == b_reclaim_next_phys))
-                b_reclaim_q <= w_host_data;
-            else if (b_reclaim_adv)
-                b_reclaim_q <= (skid_valid && (skid_addr == b_reclaim_p1_phys)) ? skid_data : b_reclaim_p1_bank;
+            // FWFT head prefetch updates (1-level 2:1 select from pre-compared stay/adv candidates!)
+            a_issue_q   <= a_issue_adv   ? a_issue_adv_val   : a_issue_stay_val;
+            a_reclaim_q <= a_reclaim_adv ? a_reclaim_adv_val : a_reclaim_stay_val;
+            b_issue_q   <= b_issue_adv   ? b_issue_adv_val   : b_issue_stay_val;
+            b_reclaim_q <= b_reclaim_adv ? b_reclaim_adv_val : b_reclaim_stay_val;
 
             // Pointer updates (Ring A & Ring B)
             if (a_alloc_adv)    a_alloc    <= adv_a(a_alloc, unified_128);
@@ -547,6 +581,20 @@ module wf_ring_fabric (
             // Never push to full ring or overwrite an occupied skid slot
             assert(!(host_tx_commit && target_full));
             assert(!(host_to_skid && skid_valid));
+
+            // Prove almost_full guarantees >=2 free/inflight RX slots whenever ready && !almost_full
+            if (pec0_rx_ready && !pec0_rx_almost_full) begin
+                if (pec0_is_rxonly)
+                    assert((d_total + 10'd2) <= a_cap);
+                else
+                    assert(d_inflight >= 10'd2);
+            end
+            if (pec1_rx_ready && !pec1_rx_almost_full) begin
+                if (pec1_is_rxonly)
+                    assert((fb_total + 9'd2) <= 9'd64);
+                else
+                    assert(fb_inflight >= 9'd2);
+            end
 
             // In unified 128B modes (00 and 10), Ring B is inactive and remains quiescent at 0
             if (unified_128) begin

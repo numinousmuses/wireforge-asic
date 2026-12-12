@@ -38,6 +38,7 @@ module wf_pec #(
     output reg  [7:0]  ring_rx_data,
     output reg         ring_rx_push,
     input  wire        ring_rx_ready,
+    input  wire        ring_rx_almost_full,
 
     // Pin interface (8 bits for PEC0, lower 4 bits used by PEC1)
     input  wire [7:0]  pin_raw_in,
@@ -258,7 +259,9 @@ module wf_pec #(
         endcase
     end
 
-    // WAIT ready evaluation
+    // WAIT ready evaluation (ring_rx_push is registered; allow 1 byte/clk back-to-back
+    // streaming whenever >=2 slots exist, guarding only the exact final slot!)
+    wire rx_ready_eff = ring_rx_ready && !(ring_rx_push && ring_rx_almost_full);
     reg wait_met;
     always @(*) begin
         case (imm[10:8])
@@ -267,14 +270,14 @@ module wf_pec #(
             3'd2: wait_met = cdr_mid_tick;
             3'd3: wait_met = cdr_end_tick;
             3'd4: wait_met = ring_tx_valid;
-            3'd5: wait_met = ring_rx_ready;
+            3'd5: wait_met = rx_ready_eff;
             3'd6: wait_met = (peer_evt_in[imm[5:4]] == imm[7]);
             3'd7: wait_met = ((pins[3:0] & imm[3:0]) == imm[7:4]);
             default: wait_met = 1'b1;
         endcase
     end
 
-    // Stall checks
+    // Wait / ring stall checks (ring_rx_push is registered, so guard back-to-back blocking push)
     wire dup_need_pull = (op == 4'd4) && !imm[10] && (osr_cnt == 4'd0);
     wire dup_ext_wait  = (op == 4'd4) && imm[5] && !(imm[4] ? pin_rise[cfg_side_pin] : pin_fall[cfg_side_pin]);
     wire dup_stalled   = dup_ext_wait || (dup_need_pull && !ring_tx_valid);
@@ -282,7 +285,7 @@ module wf_pec #(
     wire out_need_pull = (op == 4'd2) && imm[2] && (osr_cnt == 4'd0) && !(imm[0] && stuff_hit);
     wire out_stalled   = out_need_pull && !ring_tx_valid;
     wire ring_stalled  = (op == 4'd5) && (((imm[2:0] == 3'd0) && !ring_tx_valid) ||
-                                          ((imm[2:0] == 3'd2) && !ring_rx_ready));
+                                          ((imm[2:0] == 3'd2) && !rx_ready_eff));
     wire wait_stalled  = (op == 4'd1) && !wait_met;
     wire rfx_wait_cdr  = (op == 4'd8) && imm[10] && !cdr_mid_tick;
 
@@ -395,16 +398,28 @@ module wf_pec #(
     wire [7:0] crc_raw_byte = cfg_crc_lsb ? crc_reg[7:0] : crc_msb_raw;
     wire [7:0] crc_byte_out = imm[3] ? ~crc_raw_byte : crc_raw_byte;
 
-    // Next PC computation (can_exec factored out to FF enable, pulling stalls off imem mux!)
+    // Next PC computation: factor BOTH can_exec AND rfx_stay/HALT onto FF enable!
+    // Keeps pins/reflex/rfx_is_match/wait_met/stalls completely off the 48x20 imem mux!
     wire [5:0] pc_plus1  = pc + 6'd1;
     wire [5:0] pc_minus1 = pc - 6'd1;
+    wire       rfx_stay  = (op == 4'd8) && (rfx_wait_cdr || (imm[6] && !rfx_should_exit));
+    wire       pc_advance = can_exec && !rfx_stay && (op != 4'd15);
     wire [5:0] exec_next_pc =
-        (op == 4'd0)  ? (jmp_taken ? imm[5:0] : pc_plus1) :
-        (op == 4'd4)  ? (imm[7] ? pc_minus1 : pc_plus1) :
-        (op == 4'd8)  ? ((rfx_wait_cdr || (imm[6] && !rfx_should_exit)) ? pc : pc_plus1) :
-        (op == 4'd15) ? pc : pc_plus1;
+        (op == 4'd0 && jmp_taken) ? imm[5:0] :
+        (op == 4'd4 && imm[7])    ? pc_minus1 :
+                                    pc_plus1;
 
-    // Ring handshake outputs (pure combinational wires, zero self-triggering!)
+    // Fast dedicated ring_tx_pop (bypasses wait_met/rfx/isr/rx_ready for low cross-chip delay!)
+    wire exec_base      = run && !done && (delay_cnt == 11'd0);
+    wire out_crc_stall  = dup_pend_valid && dup_pend_writes_crc && imm[1];
+    wire dup_crc_stall  = dup_pend_valid && dup_pend_writes_crc && imm[6];
+    wire fast_tx_pop    = exec_base && ring_tx_valid && (
+        (op == 4'd2 && imm[2] && (osr_cnt == 4'd0) && !(imm[0] && stuff_hit) && !out_crc_stall) ||
+        (op == 4'd4 && !imm[10] && (osr_cnt == 4'd0) && !dup_ext_wait && !dup_crc_stall) ||
+        (op == 4'd5 && (imm[2:0] == 3'd0 || imm[2:0] == 3'd1))
+    );
+
+    // Ring RX push request (registered at PEC output to sever u_pec -> u_ring.bank* critical path!)
     wire in_want_push  = can_exec && (op == 4'd3) && imm[2] && !in_do_skip && (in_next_isr_cnt >= 4'd8);
     wire rng_want_push = can_exec && (op == 4'd5) && (imm[2:0] == 3'd2 || imm[2:0] == 3'd3);
     wire rfx_want_push = can_exec && (op == 4'd8) && !rfx_wait_cdr && imm[9] && rfx_emit_eff && (rfx_next_isr_cnt >= 4'd8);
@@ -416,13 +431,7 @@ module wf_pec #(
                               rfx_want_push ? rfx_next_isr : isr;
 
     always @(*) begin
-        ring_tx_pop  = can_exec && (
-            (op == 4'd2 && imm[2] && (osr_cnt == 4'd0) && !(imm[0] && stuff_hit) && ring_tx_valid) ||
-            (op == 4'd4 && !imm[10] && (osr_cnt == 4'd0) && ring_tx_valid) ||
-            (op == 4'd5 && (imm[2:0] == 3'd0 || imm[2:0] == 3'd1) && ring_tx_valid)
-        );
-        ring_rx_push = rx_want_push && ring_rx_ready;
-        ring_rx_data = rx_want_data;
+        ring_tx_pop = fast_tx_pop;
     end
 
     wire [5:0] init_pc_next = (we_cfg && (w_cfg_addr == 4'd7)) ? w_cfg_data[5:0] : cfg_init_pc;
@@ -488,6 +497,8 @@ module wf_pec #(
             dup_pend_width  <= 2'd0;
             dup_pend_crc    <= 1'b0;
             was_running     <= 1'b0;
+            ring_rx_push    <= 1'b0;
+            ring_rx_data    <= 8'd0;
         end else begin
             // Always update synchronizers
             pin_meta <= pin_raw_in;
@@ -577,6 +588,7 @@ module wf_pec #(
                 dup_pend_valid <= 1'b0;
                 dup_pend_width <= 2'd0;
                 dup_pend_crc   <= 1'b0;
+                ring_rx_push   <= 1'b0;
             end else begin
                 was_running <= 1'b1;
                 // Active execution: advance CDR timer every clock
@@ -593,8 +605,13 @@ module wf_pec #(
                     tx_underrun <= 1'b0;
                 end
 
+                // Registered ring RX push output (severs u_pec -> u_ring.bank* critical path!)
+                ring_rx_push <= rx_want_push && rx_ready_eff;
+                if (rx_want_push && rx_ready_eff)
+                    ring_rx_data <= rx_want_data;
+
                 // Sticky RX overrun flag if any auto-push drops a byte into a full ring
-                if (rx_want_push && !ring_rx_ready)
+                if (rx_want_push && !rx_ready_eff)
                     rx_overrun <= 1'b1;
 
                 // Drain pipelined +1-cycle DUPLEX SAMPLE capture (runs independently of LAUNCH!)
@@ -609,10 +626,12 @@ module wf_pec #(
                 if (delay_cnt != 11'd0) begin
                     delay_cnt <= delay_cnt - 11'd1;
                 end else if (can_exec) begin
-                    // Advance PC & zero-latency pre-fetch next instruction ONLY when executing
-                    // (keeps stalls/waits/delay_cnt completely off the 48x20 imem mux!)
-                    pc <= exec_next_pc;
-                    ir <= (exec_next_pc < 6'd48) ? imem[exec_next_pc] : 20'hF0000;
+                    // Advance PC & zero-latency pre-fetch next instruction ONLY when PC changes
+                    // (keeps pins/reflex/stalls/waits/HALT completely off the 48x20 imem mux!)
+                    if (pc_advance) begin
+                        pc <= exec_next_pc;
+                        ir <= (exec_next_pc < 6'd48) ? imem[exec_next_pc] : 20'hF0000;
+                    end
 
                     if (side_en)
                         pin_val[cfg_side_pin] <= side_val;
