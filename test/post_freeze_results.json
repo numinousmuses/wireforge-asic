@@ -1,0 +1,22 @@
+[
+  {
+    "test": "RTL Freeze Immutability (rtl-freeze-v1)",
+    "pass": true,
+    "detail": "PASS: git diff rtl-freeze-v1 (03ac08c) -- src/ == 0 bytes changed"
+  },
+  {
+    "test": "Post-Freeze Open-Drain I2C Target Responder",
+    "pass": true,
+    "detail": "PASS: Post-freeze I2C Target (29 instrs): match=0x52 stretched=32 clks ACK=0 data=0x6D, wrong-addr NACK=1!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_pf_i2c_target_kk8xyadf/tb.sv:233: $finish called at 14765000 (1ps)"
+  },
+  {
+    "test": "Post-Freeze ARM CoreSight SWD Bidirectional Host",
+    "pass": true,
+    "detail": "PASS: Post-freeze ARM SWD Host (27 instrs): req=0xA5 -> TRN -> ACK=OK -> IDCODE=0x2ba01477!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_pf_swd_host_2dl0y_wm/tb.sv:188: $finish called at 7290000 (1ps)"
+  },
+  {
+    "test": "Post-Freeze USB LS Bidirectional DATA0->ACK Responder",
+    "pass": true,
+    "detail": "PASS: Post-freeze USB LS Responder (31 instrs): valid DATA0 -> CRC16=OK -> turnaround -> exact 19-sym NRZI ACK(0xD2)+EOP! | PASS: USB LS 1-bit corrupted DATA0 -> CRC16=0 -> stayed 100% silent (0 clocks driven)!"
+  }
+]

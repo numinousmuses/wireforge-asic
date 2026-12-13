@@ -1,7 +1,7 @@
 # WireForge Architecture & ISA Reference
 
 **Top module:** `tt_um_joshua_wireforge`  
-**Target technology:** Tiny Tapeout 8×4 tiles, IHP 130 nm `SG13CMOS5L` (`1,724.16 × 710.64 µm`, `1,208,170 µm²` core)  
+**Target technology:** Tiny Tapeout 8×4 tiles, IHP 130 nm `SG13CMOS5L` (`1,724.16 × 710.64 µm`, `1,208,170 µm²` core, `50.24%` active post-route utilization, signed off at 60 MHz multi-corner on `rtl-freeze-v1` / `03ac08c`)  
 **Author:** Joshua Okolo  
 
 ---
@@ -47,19 +47,19 @@ A common trap in programmable protocol emulators is bolting hardcoded USB, Ether
 
 1. **4-Bank Zero-Copy Ownership-Transfer Ring (`src/wf_ring_fabric.v`):**
    - 128 bytes organized physically as **4 banks × 32 bytes** with address mapping `bank = {slot[6], slot[0]}`, `row = slot[5:1]`.
-   - **Timing win:** Every read mux is only **32:1** instead of 128:1, enabling high-frequency synthesis.
+   - **Timing win:** Every read mux is only **32:1** instead of 128:1, and First-Word Fall-Through (FWFT) registered head prefetches (`a_issue_q`, `b_issue_q`, `a_reclaim_q`, `b_reclaim_q`) plus cycle-exact registered `a_tx_avail_q`/`b_tx_avail_q` flags and `almost_full` lookahead completely decouple storage arrays and pointer comparators from PEC and output-pin timing paths (`62.9 MHz` slow / `110.0 MHz` typ reg-to-reg post-RCX).
    - **Zero contention:** In Split (`64B + 64B`) and Bidirectional Bridge modes, PEC0 (`slots 0..63`) only accesses Banks 0–1 while PEC1 (`slots 64..127`) only accesses Banks 2–3—eliminating cross-lane write conflicts by construction. Within a lane, consecutive slots alternate even/odd banks, and a **1-byte write skid buffer with transparent read forwarding** eliminates host-TX vs wire-RX write-port stalls.
    - **Four ring topologies:** Unified 128B (`ring_mode=00`), Split 64B+64B (`01`), Zero-Copy Bridge PEC0→PEC1 (`10`), and Bidirectional Zero-Copy Bridge (`11`).
-   - **Proven by unbounded $k$-induction:** The 4-pointer ownership lifecycle (`reclaim ≤ complete ≤ issue ≤ alloc`, `occ ≤ 128`, `complete` guarded by `a_inflight`) is mathematically proven with SymbiYosys + Bitwuzla.
+   - **Proven by unbounded $k$-induction:** The 4-pointer ownership lifecycle (`reclaim ≤ complete ≤ issue ≤ alloc`, `occ ≤ 128`), **universal `anyconst` byte preservation across bank arbitration, skid, and FWFT prefetches**, cycle-exact `a_tx_avail_q`/`b_tx_avail_q` flags, and `almost_full` $\ge 2$-slot lookahead are all mathematically proven across all 12 legal modes with SymbiYosys + Bitwuzla.
 
 2. **Symmetric Protocol Execution Cores (`src/wf_pec.v`):**
-   - **20-bit single-cycle ISA:** `[19:16]=op`, `[15:14]={side_en, side_val}`, `[13:11]=inline_delay(0..7)`, `[10:0]=payload`.
-   - **`DUPLEX` opcode:** Simultaneously launches 1, 2, or 4 TX bits from OSR (auto-pulling from the ring) and samples 1, 2, or 4 RX bits into ISR (auto-pushing back into the exact same ownership slot) with inline `side_set` SCLK toggling and `wrap_back` (no `JMP` bubble). Achieves exact **`f_clk / 2`** wire clock in **2 instructions** for ALL four SPI modes and 4-bit Quad-SPI (`25.0 MB/s` at 100 MHz).
-   - **Direct Reflex Table (`REFLEX` opcode, 16×12-bit):** Indexed in parallel with instruction decode by `{rstate[1:0], pins[base +: 2]}` for **1-cycle stateful symbol decoding** (100M pairs/s quadrature, NRZI differential decode + SE0/EOP detect, Manchester decode + violation detect, or custom line codes).
-   - **Generic Protocol Sidecar:** Configurable 32-bit CRC/LFSR (`CRC-5`, `CRC-8`, `CRC-15`, `CRC-16`, `CRC-32`, LSB- or MSB-first, programmable seed/poly/magic), programmable `K`-bit stuffer/unstuffer (`K=5` CAN, `K=6` USB), and edge-realigned digital CDR bit timer.
+   - **20-bit single-cycle ISA:** `[19:16]=op`, `[15:14]={side_en, side_val}`, `[13:11]=inline_delay(0..7)`, `[10:0]=payload`, with parallel sequential/jump zero-latency instruction prefetch (`imem_seq` / `imem_jmp`) and registered `ring_rx_push`/`ring_rx_data` output stage.
+   - **`DUPLEX` opcode:** Simultaneously launches 1, 2, or 4 TX bits from OSR (auto-pulling from the ring) and samples 1, 2, or 4 RX bits into ISR (auto-pushing back into the exact same ownership slot) with inline `side_set` SCLK toggling, `wrap_back` (no `JMP` bubble), optional `+1`-cycle pipelined MISO capture (`cfg_dup_delay`) with automatic ISR/CRC hazard interlock for >20 ns board round-trip latency, and optional external SCLK target wait. Achieves exact **`f_clk / 2`** wire clock in **2 instructions** for ALL four SPI modes (`30 MHz` @ 60 MHz core) and 4-bit Quad-SPI (`15.0 MB/s` @ 60 MHz).
+   - **Direct Reflex Table (`REFLEX` opcode, 16×12-bit):** Indexed in parallel with instruction decode by `{rstate[1:0], pins[base +: 2]}` for **1-cycle stateful symbol decoding** (quadrature, NRZI differential decode + SE0/EOP detect, Manchester decode + violation detect, or custom line codes).
+   - **Generic Protocol Sidecar & Sticky Telemetry:** Configurable 32-bit CRC/LFSR (`CRC-5`, `CRC-8`, `CRC-15`, `CRC-16`, `CRC-32`, LSB- or MSB-first, programmable seed/poly/magic), programmable `K`-bit stuffer/unstuffer (`K=5` CAN, `K=6` USB), edge-realigned digital CDR bit timer, and sticky error telemetry (`stuff_err`, `reflex_err`, `rx_overrun`, `tx_underrun`, preserved across `!run`, atomically cleared by `err_clear`).
 
-3. **4-Bit Nibble Command Loader (`src/wf_cfg_port.v`):**
-   - Loads a 32-bit command in **9 clock cycles** (8 nibbles MSB-first + 1 commit), **11.4× faster** than a 1-bit serial loader (103 clocks/command). Reloads a full SPI controller image in **45 clocks (0.45 µs at 100 MHz)**.
+3. **Dual-Mode 4-Bit Nibble Command Loader (`src/wf_cfg_port.v`):**
+   - Loads a 32-bit command in **9 clock cycles** (8 nibbles MSB-first + 1 commit) with a 1-cycle registered `cmd_valid_q`/`cmd_word_q` output stage (back-to-back safe, completely isolates external `ui_in[6]` from chip-wide write enables), **plus** unified 2-FF phase-aligned `slow_host_mode` for live RP2350 MicroPython/PIO board control (`host/rp2350_driver.py`).
 
 4. **Multi-Mode Independent Hardware Trigger (`src/wf_trigger.v`):**
    - Operates independently of both PECs on `uio[3] → uio[4]`. Supports 2-FF async safe (`01`), **dual-edge posedge+negedge async fast (`10`)**, and 1-cycle synchronous bypass (`11`).

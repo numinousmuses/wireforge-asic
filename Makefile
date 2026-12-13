@@ -1,9 +1,9 @@
 # WireForge ASIC — Master Build, Verification, Benchmark & Synthesis Makefile
 PYTHON ?= python3
 
-.PHONY: all stats verify cocotb demos bench formal synth clean
+.PHONY: all stats verify cocotb demos postfreeze bench formal synth clean
 
-all: stats verify demos bench formal synth
+all: stats verify demos postfreeze bench formal synth
 
 stats:
 	$(PYTHON) firmware/wf_protocols.py
@@ -16,6 +16,9 @@ cocotb:
 
 demos:
 	$(PYTHON) demos/run_demos.py
+
+postfreeze:
+	$(PYTHON) test/test_post_freeze.py
 
 bench:
 	$(PYTHON) benchmarks/run_benchmarks.py
