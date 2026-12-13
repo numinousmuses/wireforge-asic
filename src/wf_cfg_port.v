@@ -21,21 +21,32 @@ module wf_cfg_port (
     reg [31:0] shift_reg;
     reg [3:0]  nib_cnt;
     reg        commit_q;
+    reg        cmd_valid_q;
+    reg [31:0] cmd_word_q;
 
     // Rising-edge commit detection prevents accidental double-commit if host holds commit high
     wire commit_rise = commit && !commit_q;
+    wire commit_fire = cfg_mode && commit_rise && !strobe && (nib_cnt == 4'd8);
 
-    assign cmd_valid = !rst && cfg_mode && commit_rise && !strobe && (nib_cnt == 4'd8);
-    assign cmd_op    = shift_reg[31:29];
-    assign cmd_addr  = shift_reg[28:22];
-    assign cmd_data  = shift_reg[21:0];
+    // 1-cycle registered command outputs completely isolate external ui_in[6] timing
+    // from chip-wide imem/cfg/reflex/ring write paths (0 throughput penalty; back-to-back safe!)
+    assign cmd_valid = cmd_valid_q;
+    assign cmd_op    = cmd_word_q[31:29];
+    assign cmd_addr  = cmd_word_q[28:22];
+    assign cmd_data  = cmd_word_q[21:0];
 
     always @(posedge clk) begin
         if (rst) begin
-            shift_reg <= 32'd0;
-            nib_cnt   <= 4'd0;
-            commit_q  <= 1'b0;
+            shift_reg   <= 32'd0;
+            nib_cnt     <= 4'd0;
+            commit_q    <= 1'b0;
+            cmd_valid_q <= 1'b0;
+            cmd_word_q  <= 32'd0;
         end else begin
+            cmd_valid_q <= commit_fire;
+            if (commit_fire)
+                cmd_word_q <= shift_reg;
+
             commit_q <= cfg_mode && commit;
             if (!cfg_mode) begin
                 nib_cnt  <= 4'd0;

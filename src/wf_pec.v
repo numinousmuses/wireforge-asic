@@ -398,16 +398,18 @@ module wf_pec #(
     wire [7:0] crc_raw_byte = cfg_crc_lsb ? crc_reg[7:0] : crc_msb_raw;
     wire [7:0] crc_byte_out = imm[3] ? ~crc_raw_byte : crc_raw_byte;
 
-    // Next PC computation: factor BOTH can_exec AND rfx_stay/HALT onto FF enable!
-    // Keeps pins/reflex/rfx_is_match/wait_met/stalls completely off the 48x20 imem mux!
-    wire [5:0] pc_plus1  = pc + 6'd1;
-    wire [5:0] pc_minus1 = pc - 6'd1;
-    wire       rfx_stay  = (op == 4'd8) && (rfx_wait_cdr || (imm[6] && !rfx_should_exit));
-    wire       pc_advance = can_exec && !rfx_stay && (op != 4'd15);
-    wire [5:0] exec_next_pc =
-        (op == 4'd0 && jmp_taken) ? imm[5:0] :
-        (op == 4'd4 && imm[7])    ? pc_minus1 :
-                                    pc_plus1;
+    // Next PC & parallel IMEM prefetch: pre-read sequential vs jump targets from pure FFs
+    // so pins/uio_in/jmp_taken/stalls NEVER traverse the 48x20 imem mux!
+    wire [5:0]  pc_plus1     = pc + 6'd1;
+    wire [5:0]  pc_minus1    = pc - 6'd1;
+    wire        rfx_stay     = (op == 4'd8) && (rfx_wait_cdr || (imm[6] && !rfx_should_exit));
+    wire        pc_advance   = can_exec && !rfx_stay && (op != 4'd15);
+    wire [5:0]  seq_next_pc  = (op == 4'd4 && imm[7]) ? pc_minus1 : pc_plus1;
+    wire [19:0] imem_seq     = (seq_next_pc < 6'd48) ? imem[seq_next_pc] : 20'hF0000;
+    wire [19:0] imem_jmp     = (imm[5:0]    < 6'd48) ? imem[imm[5:0]]    : 20'hF0000;
+    wire        take_jmp     = (op == 4'd0) && jmp_taken;
+    wire [5:0]  exec_next_pc = take_jmp ? imm[5:0] : seq_next_pc;
+    wire [19:0] exec_next_ir = take_jmp ? imem_jmp : imem_seq;
 
     // Fast dedicated ring_tx_pop (bypasses wait_met/rfx/isr/rx_ready for low cross-chip delay!)
     wire exec_base      = run && !done && (delay_cnt == 11'd0);
@@ -627,10 +629,10 @@ module wf_pec #(
                     delay_cnt <= delay_cnt - 11'd1;
                 end else if (can_exec) begin
                     // Advance PC & zero-latency pre-fetch next instruction ONLY when PC changes
-                    // (keeps pins/reflex/stalls/waits/HALT completely off the 48x20 imem mux!)
+                    // (uses parallel imem_seq/imem_jmp so uio_in/jmp_taken only hit 1 2:1 mux!)
                     if (pc_advance) begin
                         pc <= exec_next_pc;
-                        ir <= (exec_next_pc < 6'd48) ? imem[exec_next_pc] : 20'hF0000;
+                        ir <= exec_next_ir;
                     end
 
                     if (side_en)

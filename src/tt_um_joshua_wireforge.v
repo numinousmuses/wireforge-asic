@@ -116,9 +116,11 @@ module tt_um_joshua_wireforge (
     reg [1:0]  trig_mode;       // 00=off, 01=2FF async, 10=dual-edge, 11=1-cyc sync
     reg        ring_flush;
     reg [2:0]  status_sel;      // selects uo_out[7:6] telemetry meaning
-    reg        err_clear_pulse;
     reg        hitless_arm;
     reg [1:0]  hitless_target;
+
+    // Atomic error clear directly from registered cmd_valid_q/cmd_word_q (same edge as status_sel!)
+    wire err_clear_cmd = !stop_sync[1] && cmd_valid && (cmd_op == 3'd7) && cmd_data[4];
 
     wire       cfg_push_en   = cmd_valid && (cmd_op == 3'd5);
     wire       cfg_push_lane = cmd_addr[0];
@@ -146,12 +148,10 @@ module tt_um_joshua_wireforge (
             ring_flush      <= 1'b0;
             status_sel      <= 3'b000;
             slow_host_mode  <= 1'b0;
-            err_clear_pulse <= 1'b0;
             hitless_arm     <= 1'b0;
             hitless_target  <= 2'b00;
         end else begin
             ring_flush      <= 1'b0;
-            err_clear_pulse <= 1'b0;
 
             if (stop_sync[1]) begin
                 pec0_run_reg <= 1'b0;
@@ -186,7 +186,6 @@ module tt_um_joshua_wireforge (
                     // Explicit write-enable bit [5] prevents accidental slow_host_mode clobber!
                     if (cmd_data[5])
                         slow_host_mode <= cmd_data[3];
-                    err_clear_pulse <= cmd_data[4];
                 end
             end
         end
@@ -254,7 +253,7 @@ module tt_um_joshua_wireforge (
         .clk             (clk),
         .rst             (rst_core),
         .run             (pec0_run),
-        .err_clear       (err_clear_pulse),
+        .err_clear       (err_clear_cmd),
         .we_imem         (cmd_valid && (cmd_op == 3'd0)),
         .w_imem_addr     (cmd_addr[5:0]),
         .w_imem_data     (cmd_data[19:0]),
@@ -289,7 +288,7 @@ module tt_um_joshua_wireforge (
         .clk             (clk),
         .rst             (rst_core),
         .run             (pec1_run),
-        .err_clear       (err_clear_pulse),
+        .err_clear       (err_clear_cmd),
         .we_imem         (cmd_valid && (cmd_op == 3'd1)),
         .w_imem_addr     (cmd_addr[5:0]),
         .w_imem_data     (cmd_data[19:0]),

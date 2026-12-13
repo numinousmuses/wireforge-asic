@@ -77,11 +77,14 @@ module wf_ring_fabric (
     // Ring B pointers (7-bit: MSB = wrap phase; lower 6 bits = 0..63 -> physical slots 64..127)
     reg [6:0] b_alloc, b_issue, b_complete, b_reclaim;
 
-    // FWFT registered head prefetches (cuts bank muxes completely off PEC & uo_out paths!)
+    // FWFT registered head prefetches + registered TX-available flags
+    // (cuts BOTH bank muxes AND pointer comparators off PEC & uo_out paths!)
     reg [7:0] a_issue_q;
     reg [7:0] b_issue_q;
     reg [7:0] a_reclaim_q;
     reg [7:0] b_reclaim_q;
+    reg       a_tx_avail_q;
+    reg       b_tx_avail_q;
 
     wire unified_128 = (ring_mode == 2'b00) || (ring_mode == 2'b10);
     wire bridge_0to1 = (ring_mode == 2'b10);
@@ -190,9 +193,9 @@ module wf_ring_fabric (
     wire [7:0] host_rx_word = host_on_b ? b_reclaim_q : a_reclaim_q;
     assign host_rx_nibble = host_rx_valid ? (host_rx_half ? host_rx_word[3:0] : host_rx_word[7:4]) : 4'd0;
 
-    assign pec0_tx_valid = bridge_0to1 ? 1'b0 : (bridge_bi ? b_tx_avail : a_tx_avail);
+    assign pec0_tx_valid = bridge_0to1 ? 1'b0 : (bridge_bi ? b_tx_avail_q : a_tx_avail_q);
     assign pec1_tx_valid = (ring_mode == 2'b00) ? 1'b0 :
-                           ((bridge_0to1 || bridge_bi) ? a_tx_avail : b_tx_avail);
+                           ((bridge_0to1 || bridge_bi) ? a_tx_avail_q : b_tx_avail_q);
 
     assign pec0_tx_data  = bridge_bi ? b_issue_q : a_issue_q;
     assign pec1_tx_data  = (bridge_0to1 || bridge_bi) ? a_issue_q : b_issue_q;
@@ -412,6 +415,14 @@ module wf_ring_fabric (
         (skid_valid && (skid_addr == b_reclaim_p1_phys)) ? skid_data :
         b_reclaim_p1_bank;
 
+    // Pre-computed next-cycle TX-available flags (a_issue_adv/b_issue_adv drive only 1 final 2:1 mux!)
+    wire [7:0] a_alloc_next = a_alloc_adv ? a_alloc_p1 : a_alloc;
+    wire [6:0] b_alloc_next = b_alloc_adv ? b_alloc_p1 : b_alloc;
+    wire a_tx_avail_stay = unified_128 ? (a_issue    != a_alloc_next) : (a_issue[6:0]    != a_alloc_next[6:0]);
+    wire a_tx_avail_adv  = unified_128 ? (a_issue_p1 != a_alloc_next) : (a_issue_p1[6:0] != a_alloc_next[6:0]);
+    wire b_tx_avail_stay = (b_issue    != b_alloc_next);
+    wire b_tx_avail_adv  = (b_issue_p1 != b_alloc_next);
+
     // Dedicated bank storage block (no rst fanout into 1,024 bank FFs!)
     always @(posedge clk) begin
         if (b0_we) bank0[b0_row] <= b0_wdata;
@@ -435,6 +446,8 @@ module wf_ring_fabric (
             b_issue_q     <= 8'd0;
             a_reclaim_q   <= 8'd0;
             b_reclaim_q   <= 8'd0;
+            a_tx_avail_q  <= 1'b0;
+            b_tx_avail_q  <= 1'b0;
             host_tx_half  <= 1'b0;
             host_tx_upper <= 4'd0;
             host_rx_half  <= 1'b0;
@@ -463,11 +476,13 @@ module wf_ring_fabric (
                 skid_valid <= 1'b0;
             end
 
-            // FWFT head prefetch updates (1-level 2:1 select from pre-compared stay/adv candidates!)
-            a_issue_q   <= a_issue_adv   ? a_issue_adv_val   : a_issue_stay_val;
-            a_reclaim_q <= a_reclaim_adv ? a_reclaim_adv_val : a_reclaim_stay_val;
-            b_issue_q   <= b_issue_adv   ? b_issue_adv_val   : b_issue_stay_val;
-            b_reclaim_q <= b_reclaim_adv ? b_reclaim_adv_val : b_reclaim_stay_val;
+            // FWFT head prefetch & TX-available flag updates (1-level 2:1 select from stay/adv!)
+            a_issue_q    <= a_issue_adv   ? a_issue_adv_val   : a_issue_stay_val;
+            a_reclaim_q  <= a_reclaim_adv ? a_reclaim_adv_val : a_reclaim_stay_val;
+            b_issue_q    <= b_issue_adv   ? b_issue_adv_val   : b_issue_stay_val;
+            b_reclaim_q  <= b_reclaim_adv ? b_reclaim_adv_val : b_reclaim_stay_val;
+            a_tx_avail_q <= a_issue_adv   ? a_tx_avail_adv    : a_tx_avail_stay;
+            b_tx_avail_q <= b_issue_adv   ? b_tx_avail_adv    : b_tx_avail_stay;
 
             // Pointer updates (Ring A & Ring B)
             if (a_alloc_adv)    a_alloc    <= adv_a(a_alloc, unified_128);
@@ -581,6 +596,10 @@ module wf_ring_fabric (
             // Never push to full ring or overwrite an occupied skid slot
             assert(!(host_tx_commit && target_full));
             assert(!(host_to_skid && skid_valid));
+
+            // Prove registered TX-available flags are 100% cycle-exact with pointer inequality
+            assert(a_tx_avail_q == a_tx_avail);
+            assert(b_tx_avail_q == b_tx_avail);
 
             // Prove almost_full guarantees >=2 free/inflight RX slots whenever ready && !almost_full
             if (pec0_rx_ready && !pec0_rx_almost_full) begin

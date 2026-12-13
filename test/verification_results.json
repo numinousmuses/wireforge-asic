@@ -4,7 +4,7 @@
     {
       "test": "SPI Modes 0-3 (50 MHz SCLK)",
       "passed": true,
-      "detail": "PASS: SPI mode 0 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m0_ahqtu8fw/tb.sv:211: $finish called at 3785000 (1ps) | PASS: SPI mode 1 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m1_ipa_imug/tb.sv:211: $finish called at 3785000 (1ps) | PASS: SPI mode 2 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m2_kvsgez7_/tb.sv:211: $finish called at 3785000 (1ps) | PASS: SPI mode 3 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m3_nc4081ah/tb.sv:211: $finish called at 3785000 (1ps)"
+      "detail": "PASS: SPI mode 0 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m0_hnawgpbw/tb.sv:211: $finish called at 3795000 (1ps) | PASS: SPI mode 1 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m1_zytbv76b/tb.sv:211: $finish called at 3795000 (1ps) | PASS: SPI mode 2 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m2__3p2vu3_/tb.sv:211: $finish called at 3795000 (1ps) | PASS: SPI mode 3 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m3_wilpb3ae/tb.sv:211: $finish called at 3795000 (1ps)"
     },
     {
       "test": "SPI DUPLEX +1-clk Sample Delay (30 MHz + 20 ns RT)",
@@ -14,27 +14,27 @@
     {
       "test": "4-Bit Quad-SPI (25.0 MB/s)",
       "passed": true,
-      "detail": "PASS: QSPI 32B 4-bit @ 50MHz SCLK (span_ns=1260 -> 25.0 MB/s)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_qspi_3i70nsue/tb.sv:200: $finish called at 3075000 (1ps)"
+      "detail": "PASS: QSPI 32B 4-bit @ 50MHz SCLK (span_ns=1260 -> 25.0 MB/s)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_qspi_onfj6uxq/tb.sv:200: $finish called at 3085000 (1ps)"
     },
     {
       "test": "Concurrent UART TX + RX (10 Mbaud)",
       "passed": true,
-      "detail": "PASS: Concurrent 10 Mbaud UART TX (PEC0) -> UART RX (PEC1) 8B exact\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_uart_txrx_838_ddsa/tb.sv:168: $finish called at 10680000 (1ps)"
+      "detail": "PASS: Concurrent 10 Mbaud UART TX (PEC0) -> UART RX (PEC1) 8B exact\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_uart_txrx_f75x05ub/tb.sv:168: $finish called at 10690000 (1ps)"
     },
     {
       "test": "I2C Open-Drain + Clock Stretching",
       "passed": true,
-      "detail": "PASS: I2C open-drain + 120-clk target clock stretch + ACK=0 + START/STOP exact\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_i2c_stretch_v_eojfzs/tb.sv:206: $finish called at 11185000 (1ps)"
+      "detail": "PASS: I2C open-drain + 120-clk target clock stretch + ACK=0 + START/STOP exact\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_i2c_stretch_ptkeyn0g/tb.sv:206: $finish called at 11195000 (1ps)"
     },
     {
       "test": "Concurrent USB FS + 10BASE-T ETH + Neg CRC",
       "passed": true,
-      "detail": "PASS: Concurrent 100%-firmware USB FS (K=6 unstuff + CRC16=OK) + 10BASE-T ETH (Manchester + SFD + CRC32=OK)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_usb_eth_concurrent_fba8o51z/tb.sv:802: $finish called at 32500000 (1ps) | PASS: Negative control rejected 1-bit flipped Ethernet CRC-32 (crc_ok=0)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_eth_neg_crc_jf15_oi6/tb.sv:627: $finish called at 27595000 (1ps)"
+      "detail": "PASS: Concurrent 100%-firmware USB FS (K=6 unstuff + CRC16=OK) + 10BASE-T ETH (Manchester + SFD + CRC32=OK)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_usb_eth_concurrent_9mmtu0jb/tb.sv:802: $finish called at 32500000 (1ps) | PASS: Negative control rejected 1-bit flipped Ethernet CRC-32 (crc_ok=0)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_eth_neg_crc_7n3l3ey4/tb.sv:627: $finish called at 27595000 (1ps)"
     },
     {
       "test": "Unlocked 12.000 Mbps USB FS @ 60 MHz (+-2500 ppm, 2-FF Sync)",
       "passed": true,
-      "detail": "PASS: Unlocked 12.000 Mbps USB FS @ 60 MHz (+-2500 ppm, 2-FF syncs ON): 33/33 bit-exact!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_usb_ppm_y3i68xm0/tb.sv:198: $finish called at 430066130 (1ps)"
+      "detail": "PASS: Unlocked 12.000 Mbps USB FS @ 60 MHz (+-2500 ppm, 2-FF syncs ON): 33/33 bit-exact!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_usb_ppm_57w7ui2u/tb.sv:198: $finish called at 430066130 (1ps)"
     },
     {
       "test": "ISO 11898 CAN 2.0A Bit-Stuffing + CRC-15",
@@ -44,37 +44,37 @@
     {
       "test": "Zero-Copy Hardware Bridge (UART->SPI)",
       "passed": true,
-      "detail": "PASS: Zero-copy UART->SPI hardware bridge transferred 8B with ZERO host CPU!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_zero_copy_bridge_s67bf0gt/tb.sv:186: $finish called at 11155000 (1ps)"
+      "detail": "PASS: Zero-copy UART->SPI hardware bridge transferred 8B with ZERO host CPU!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_zero_copy_bridge_kdv3tnlr/tb.sv:186: $finish called at 11155000 (1ps)"
     },
     {
       "test": "Stateful Quadrature @ 100M pairs/s",
       "passed": true,
-      "detail": "PASS: Stateful quadrature 100M pairs/s (1 pair/clk, filtered idle + illegal jump)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_quadrature_100m_yo8mr7wu/tb.sv:165: $finish called at 2310000 (1ps)"
+      "detail": "PASS: Stateful quadrature 100M pairs/s (1 pair/clk, filtered idle + illegal jump)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_quadrature_100m_071mwjvb/tb.sv:165: $finish called at 2310000 (1ps)"
     },
     {
       "test": "Multi-Mode Trigger + Hard-Stop Safety",
       "passed": true,
-      "detail": "PASS: Trigger sync=5ns, dual-edge-async=8ns, hard_stop immediate tri-state OK\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_trig_stop_30jyeozi/tb.sv:150: $finish called at 837000 (1ps)"
+      "detail": "PASS: Trigger sync=5ns, dual-edge-async=8ns, hard_stop immediate tri-state OK\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_trig_stop_eee9_3g1/tb.sv:150: $finish called at 837000 (1ps)"
     },
     {
       "test": "Slow-Host RP2350 Multi-Cycle Async Strobe Mode",
       "passed": true,
-      "detail": "PASS: slow_host_mode=1 (RP2350 multi-cycle async strobes) loaded FW + streamed 8/8B SPI exact\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_slow_host_v7cn11e1/tb.sv:205: $finish called at 13905000 (1ps)"
+      "detail": "PASS: slow_host_mode=1 (RP2350 multi-cycle async strobes) loaded FW + streamed 8/8B SPI exact\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_slow_host_d__nncwz/tb.sv:205: $finish called at 13915000 (1ps)"
     },
     {
       "test": "Sticky Hardware Telemetry & Error Clear",
       "passed": true,
-      "detail": "PASS: Sticky hardware telemetry (tx_underrun=1, rx_overrun=1, err_any=1, err_clear->0) verified\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_sticky_telemetry_2yd_3s_n/tb.sv:147: $finish called at 5185000 (1ps)"
+      "detail": "PASS: Sticky hardware telemetry (tx_underrun=1, rx_overrun=1, err_any=1, err_clear->0) verified\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_sticky_telemetry_4v4ehjhk/tb.sv:147: $finish called at 5185000 (1ps)"
     },
     {
       "test": "12-Mode Constrained-Random FWFT Ring + Skid Stress",
       "passed": true,
-      "detail": "PASS: 12-mode constrained-random ring stress verified 2212 bytes bit-exact (skid_hits=11)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_ring_rand_08j1wzgn/tb.sv:135: $finish called at 42355000 (1ps)"
+      "detail": "PASS: 12-mode constrained-random ring stress verified 2212 bytes bit-exact (skid_hits=11)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_ring_rand_hfgf7jbp/tb.sv:135: $finish called at 42355000 (1ps)"
     },
     {
       "test": "Post-Freeze Unseen Protocol (SAE SENT)",
       "passed": true,
-      "detail": "PASS: Post-freeze Automotive SENT (SAE J2716) sync=56 ticks + 6 nibbles exact!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_sent_post_freeze_2dwgk57x/tb.sv:189: $finish called at 42235000 (1ps)"
+      "detail": "PASS: Post-freeze Automotive SENT (SAE J2716) sync=56 ticks + 6 nibbles exact!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_sent_post_freeze_tifia5xa/tb.sv:189: $finish called at 42235000 (1ps)"
     }
   ]
 }
