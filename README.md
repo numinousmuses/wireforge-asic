@@ -121,6 +121,36 @@ Comparing WireForge's 128-byte unified ownership ring against an instruction-lev
 
 ---
 
+## Architectural Comparison vs. Existing Alternatives
+
+Within a Tiny Tapeout `8×4` envelope (`1.225 mm²` in 130 nm `SG13CMOS5L`, 8 bidirectional pins, no on-chip DMA controller), WireForge targets the intersection of cycle-exact timing, wire-speed line-coding/framing, and post-silicon flexibility:
+
+| Architecture | Post-Silicon Flexibility | Wire-Speed Line Coding & Framing (NRZI, Manchester, Stuffing, CRC) | On-Chip Buffering & Autonomous Bridging | Reconfig Time / Area Efficiency |
+|---|---|---|---|---|
+| **WireForge (`rtl-freeze-v1`)** | **High** — 0 hardcoded protocol FSMs; 3 new bidirectional protocols added after tape-out freeze | **Single-cycle in hardware** — `REFLEX` 16×12 table + generic CRC (5–32b) + `K`-bit stuffer + edge-lock CDR | **128 B 4-bank FWFT ring** — zero-copy `PEC0 ↔ PEC1` bridging (0 host CPU) + 2.31× jitter resilience vs 16 B FIFO | **~1–5 µs** (4-bit nibble loader); **50.2% util** @ 62.9 MHz slow / 110 MHz typ |
+| **RP2040 / RP2350 PIO** | High (32 shared instructions across 4 SMs) | **No REFLEX, CRC, or bit-stuffer** — USB unstuffing/CRC-16, CAN CRC-15, and 10BASE-T CRC-32 spill onto host CPU or exceed 32 instrs | Isolated **16 B** FIFO per SM (depends on external 32-bit DMA on MCU; no zero-copy SM-to-SM ring) | Fast (MCU bus), but relies on host CPU + DMA ecosystem |
+| **Hardcoded Multi-Protocol ASIC** | **Low** — locked to protocols baked in pre-tapeout | Optimal only for pre-chosen protocols | Fixed per-block FIFOs | Smallest for fixed set, but cannot emulate unseen protocols (Joybus, SWD, SENT, custom fuzzers) |
+| **Soft-Core CPU (RV32I) + GPIO** | Full C/asm flexibility | **Too slow / jittery** — 8–20 clks/bit bit-banging caps out at ~3–5 MHz; cannot meet 12 Mbps USB FS or 30 MHz SPI | Limited by FF RAM (~256–512 B) unless external SPI RAM attached | High area per lane; non-deterministic branch timing |
+| **130 nm Embedded FPGA (eFPGA)** | Arbitrary digital logic | Fits only a few hundred LUTs in `1.2 mm²` 130 nm CMOS — cannot fit dual protocol engines + 128 B ring + CRC/CDR | Minimal after LUT/routing overhead | Slow clock & tens of thousands of bitstream clocks to reconfigure |
+
+---
+
+## Design Boundaries & How WireForge Handles Them
+
+Every Tiny Tapeout and PIO-class protocol emulator shares a set of physical and architectural boundaries. WireForge is explicit about these limits—and specifically engineered to push past the bottlenecks that restrict comparable approaches:
+
+1. **Wire-Layer vs. Control-Plane Split (`48` Instructions per Core):**
+   - *The shared boundary:* Deep upper-layer control planes (full USB enumeration/descriptor stacks, full TCP/IP) belong on a host MCU (e.g., the Tiny Tapeout RP2350 board), not inside a `1.2 mm²` 130 nm ASIC with no flash/SRAM. RP2040/RP2350 PIO (`Pico-PIO-USB`), commercial USB SIEs, Ethernet MACs, and production FPGA SmartNICs all use this exact split.
+   - *Why WireForge goes further:* PIO provides **32 instructions shared across 4 state machines** with no CRC, stuffer, or stateful symbol LUT. WireForge gives **48 dedicated instructions per core (`96` total)** with far higher semantic density (`REFLEX`, `DUPLEX`, CRC, stuffing, and CDR execute inline), so complex bidirectional protocols fit comfortably (**I²C Target w/ stretch: 29 instrs**, **ARM SWD Host: 27 instrs**, **USB LS `DATA0 → ACK` Responder: 31 instrs**). For multi-phase protocols, **1-clock hitless role morphing (`hitless_arm` + `EVENT[3]`)** swaps `PEC0`/`PEC1` atomically on a frame boundary, and the 4-bit nibble loader reprograms an idle core in ~1–5 µs.
+2. **Digital CMOS PHY Boundary (Tiny Tapeout Platform Constraint):**
+   - *The shared boundary:* Every digital Tiny Tapeout tile exposes 1.2 V CMOS I/O pads with no analog transceivers, 3.3 V USB pull-ups, or Ethernet isolation magnetics.
+   - *How WireForge mitigates board-level I/O delay:* WireForge implements the complete digital line-coding, bit-stuffing, CDR, framing, CRC, and turnaround layers, and adds **`cfg_dup_delay`** (+1-cycle pipelined MISO capture with automatic ISR/CRC hazard interlocks) to close 30 MHz full-duplex SPI across **20 ns** of external pad/level-shifter/board round-trip delay.
+3. **4-Bit Host Interface Bandwidth (Tiny Tapeout Pin Budget):**
+   - *The shared boundary:* With 8 dedicated `ui_in` and 8 `uo_out` pins on Tiny Tapeout, host-to-ASIC streaming is naturally pin-limited compared to an internal 32-bit SoC bus.
+   - *How WireForge bypasses it:* Both **zero-copy core-to-core hardware bridging** (`PEC0 ↔ PEC1` through the 128 B ring with **0 host bytes**, demonstrated on 10BASE-T → WS2812B, Joybus → UART, and UART → SPI) and the **128 B on-chip ownership ring** (absorbing `12.8 µs` host pauses without stalling the wire) decouple wire-rate operation from host-port bottlenecks, while **`slow_host_mode`** lets a real RP2350 MicroPython/PIO controller drive the chip cleanly at 60 MHz.
+
+---
+
 ## AI-Tool Usage Disclosure
 AI coding and adversarial-auditing assistants (Antigravity + Claude Code) were used during RTL iteration, multi-round adversarial verification & formal auditing, timing closure analysis, and documentation review. Every simulation, formal proof, post-freeze test, and Tiny Tapeout IHP `SG13CMOS5L` GDS/precheck/gate-level signoff run was executed and verified directly with open-source EDA tools (`iverilog`, `verilator`, `cocotb`, `yosys`, `sby`/`bitwuzla`, OpenROAD, OpenSTA, Magic, KLayout, Netgen).
 
