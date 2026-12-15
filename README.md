@@ -83,17 +83,67 @@ The full Tiny Tapeout IHP `SG13CMOS5L` flow (`gds`, `precheck`, and `gl_test`) p
 | Gate-level simulation (`gl_test`) | 3/3 `cocotb` tests passed on the routed `SG13CMOS5L` netlist |
 | Verilator `-Wall` | 0 warnings |
 
-The optional GitHub Pages `viewer` job returns 404 when the repository is private because Pages is disabled on private repos; the rendered GDS layout is checked into [docs/gds_layout.png](docs/gds_layout.png).
+The optional GitHub Pages `viewer` job did not deploy while the repository was private; the rendered GDS layout is checked into [docs/gds_layout.png](docs/gds_layout.png).
+
+## Autonomous ASIC-only demos
+
+All four demos below run strictly on the WireForge RTL through external pins with zero host CPU bytes transferred during live execution (`make demos`, [demos/run_demos.py](demos/run_demos.py), [demos/demo_results.json](demos/demo_results.json)).
+
+### 1. 10BASE-T Ethernet to WS2812B LED strip (protocol translator in a box)
+
+`PEC1` (17 instructions) receives 10BASE-T Manchester Ethernet frames, strips the 14-byte Ethernet header, validates the IEEE 802.3 CRC-32 (`0xDEBB20E3`), and writes the RGB payload straight into the shared ring. `PEC0` (9 instructions) drains the ring and drives a WS2812B 800 kHz LED strip with exact 400 ns `T0H` and 800 ns `T1H` pulses. Three RGB LEDs decode bit-exact from live Ethernet frames with 0 host bytes in the loop.
+
+### 2. Nintendo GameCube / N64 Joybus to UART bridge
+
+Nintendo N64 and GameCube controllers use a single-wire open-drain 250 kbps asymmetric pulse protocol (1 µs low / 3 µs high for `1`, 3 µs low / 1 µs high for `0`) that no standard microcontroller hardcodes in silicon. `PEC0` (18 instructions) sends the `0x01` poll command over open-drain `uio[0]`, captures the 4-byte controller response `[90 30 40 E0]`, and bridges it across the ring to `PEC1` (10 instructions) transmitting 10 Mbaud UART with 0 host bytes.
+
+### 3. Wire-speed ASIC-to-ASIC protocol fuzzer and fault injector
+
+`PEC1` (43 instructions) acts as a programmable Manchester transmitter and fault injector wired directly into `PEC0` (12 instructions), which runs a continuous Manchester receiver with CRC-32 and coding-violation detection. Across four live frames, `PEC1` sends a clean frame, a 1-bit CRC fault, a raw Manchester coding glitch, and a clean recovery frame. `PEC0` classifies all four accurately (`0x90 -> 0x10 -> 0x50 -> 0x90`) and recovers cleanly on the fourth frame.
+
+### 4. Hitless live role morphing (passive sniffer to active responder)
+
+`PEC0` (12 instructions) starts in high-Z (`oe = 0`) passively sniffing a live UART bus for the trigger byte `0xA5`, while `PEC1` (20 instructions) is pre-loaded as an active responder. The moment `PEC0` captures `[11 22 A5]`, it raises `EVENT[3]`. Hardware `hitless_arm` atomically stops `PEC0` and starts `PEC1` on the exact next clock edge (1-cycle handoff, zero pin contention), and `PEC1` immediately transmits the active reply `[CA FE]`.
 
 ## Post-freeze programmability proof
 
-To test whether the architecture actually supports unseen bidirectional protocols after tape-out, I tagged the signed-off RTL as `rtl-freeze-v1` (`03ac08c`) and then wrote three new protocols in [firmware/post_freeze_protocols.py](firmware/post_freeze_protocols.py). Running `make postfreeze` asserts that `git diff rtl-freeze-v1 -- src/` is empty (0 bytes changed in RTL) and simulates all three against independent peers ([test/test_post_freeze.py](test/test_post_freeze.py), [test/post_freeze_results.json](test/post_freeze_results.json)).
+To verify that the chip supports genuinely new bidirectional protocols after tape-out, I tagged the signed-off RTL as `rtl-freeze-v1` (`03ac08c`) and wrote three turnaround protocols purely in firmware ([firmware/post_freeze_protocols.py](firmware/post_freeze_protocols.py)). Running `make postfreeze` checks that `git diff rtl-freeze-v1 -- src/` is empty (0 bytes changed in RTL) and runs all three against independent peers ([test/test_post_freeze.py](test/test_post_freeze.py), [test/post_freeze_results.json](test/post_freeze_results.json)).
 
-- An open-drain I2C target responder (29 instructions) detects `START`, matches 7-bit address `0x52`, pulls `SCL` low for 32+ clocks of target clock stretching, drives `ACK`, receives data byte `0x6D`, and NACKs wrong address `0x33`.
-- An ARM CoreSight SWD host (27 instructions) shifts out an 8-bit LSB-first request (`0xA5`), dynamically switches the ring from `TX_ONLY` to `RX_ONLY` using `CFG_DYN`, releases `SWDIO` for the turnaround cycle, and reads back a 3-bit `ACK=OK` and 32-bit Cortex-M4 `IDCODE` (`0x2BA01477`).
-- A USB 2.0 Low-Speed bidirectional `DATA0` responder (31 instructions) listens in high-Z, decodes NRZI with `K=6` bit-unstuffing and hardware CRC-16 (`0xB001`), waits the turnaround interval, and transmits a 19-symbol NRZI `SYNC(0x80) + ACK(0xD2) + SE0 + J` packet when the CRC passes. On a 1-bit corrupted packet, it drives zero clocks and stays silent.
+### 1. Open-drain I2C target responder (29 instructions)
 
-## Verification, demos, and formal proofs
+Detects `START`, hardware-matches 7-bit address `0x52`, pulls `SCL` low to actively clock-stretch the host for 32+ clocks, drives `ACK = 0`, receives data byte `0x6D` into the ring, and ACKs it. Against wrong address `0x33`, it leaves `SDA` released (`NACK = 1`) and halts.
+
+### 2. ARM CoreSight SWD bidirectional host (27 instructions)
+
+Shifts an 8-bit LSB-first request (`0xA5`) on `SWDIO`, executes `CFG_DYN` mid-transaction to switch the ring from `TX_ONLY` to `RX_ONLY`, releases `SWDIO` for the 1-cycle turnaround (`TRN`), reads back the 3-bit target `ACK = OK (3'b001)` and 32-bit Cortex-M4 `IDCODE (0x2BA01477)` plus parity, and reclaims `SWDIO`.
+
+### 3. USB 2.0 Low-Speed bidirectional `DATA0` to `ACK` responder (31 instructions)
+
+Listens in high-Z, decodes NRZI with `K=6` bit-unstuffing and hardware CRC-16 (`0xB001`), waits the USB inter-packet turnaround delay, takes the differential bus, and transmits an exact 19-symbol NRZI `SYNC(0x80) + ACK(0xD2) + SE0 + J` reply when CRC-16 passes. When a single bit in the `DATA0` payload is flipped, `crc_ok` stays low and the chip drives 0 clocks on the bus.
+
+## Streaming benchmarks against PIO
+
+[benchmarks/run_benchmarks.py](benchmarks/run_benchmarks.py) streams 4,096 fresh TX bytes and 4,096 fresh RX bytes per run while simultaneously firing over 1,200 independent hardware trigger pulses (`wf_trigger` on `uio[3]` to `uio[4]`), and compares throughput against an instruction-level `rp2040js-1.4.3` PIO state-machine model at 60 MHz (`benchmarks/wireforge_benchmarks.json`).
+
+| Scenario | Core clk | Buffer | Cycles | Per-dir MB/s | vs 60 MHz 16B PIO | Max trig latency | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| PIO model, continuous host | 60 MHz | 16 B | 65,536 | 3.750 | 1.00x | - | 0 |
+| PIO model, simultaneous 12.8 µs pause | 60 MHz | 16 B | 153,218 | 1.604 | 1.00x | - | 0 |
+| PIO model, staggered 12.8 µs pause | 60 MHz | 16 B | 152,772 | 1.609 | 1.00x | - | 0 |
+| WireForge SPI, continuous host | 60 MHz | 128 B | 65,542 | 3.750 | 1.00x | 33.3 ns (1,237 pulses) | 0 |
+| WireForge SPI, simultaneous 12.8 µs pause | 60 MHz | 128 B | 66,306 | 3.706 | 2.31x | 33.3 ns (1,251 pulses) | 0 |
+| WireForge SPI, staggered 12.8 µs pause | 60 MHz | 128 B | 65,914 | 3.728 | 2.32x | 33.3 ns (1,244 pulses) | 0 |
+| WireForge SPI, extreme 25.6 µs pause | 60 MHz | 128 B | 106,612 | 2.305 | 1.44x | 33.3 ns (2,012 pulses) | 0 |
+| WireForge SPI, continuous host (typ/sim) | 100 MHz | 128 B | 65,542 | 6.249 | 1.67x | 20.0 ns (1,237 pulses) | 0 |
+| WireForge SPI, simultaneous 12.8 µs pause (typ/sim) | 100 MHz | 128 B | 90,228 | 4.540 | 2.83x | 20.0 ns (1,703 pulses) | 0 |
+| WireForge SPI, staggered 12.8 µs pause (typ/sim) | 100 MHz | 128 B | 90,844 | 4.509 | 2.80x | 20.0 ns (1,714 pulses) | 0 |
+| WireForge 4-bit QSPI, continuous (typ/sim) | 100 MHz | 128 B | 16,390 | 24.991 | 6.66x | 20.0 ns (309 pulses) | 0 |
+
+At the signed-off 60 MHz clock (30 MHz SPI SCLK), both WireForge and PIO hit full wire speed (3.750 MB/s per direction) when the host never pauses. Under 12.8 µs host pauses, the 16-byte PIO FIFO starves and drops to 1.604 MB/s, while WireForge's 128-byte ring rides out the outage at 3.706 to 3.728 MB/s (**2.31x to 2.32x** faster) with 0 errors and deterministic 33.3 ns hardware trigger acks running in parallel.
+
+An equal-depth 128-byte PIO parity model reaches 3.731 MB/s under the same staggered 12.8 µs pause, confirming the jitter advantage comes directly from on-chip buffer depth rather than an artificial clock advantage. On a real RP2040 MCU, system DMA feeds the 16-byte PIO FIFO; on a standalone Tiny Tapeout ASIC with no DMA controller, on-chip ring capacity sets real jitter resilience. The 100 MHz rows are included as typical-corner and simulation reference points (post-RCX typical reg-to-reg reaches 110 MHz, though Tiny Tapeout's external pad ceiling is around 60 to 66 MHz).
+
+## Verification and formal proofs
 
 The RTL verification suite (`make verify`, 15/15 passing in [test/verification_results.json](test/verification_results.json)) and the Tiny Tapeout pin-only `cocotb` suite (`make cocotb`, 3/3 passing on both RTL and the routed gate-level netlist) test protocols against independent peers.
 
@@ -113,32 +163,11 @@ The RTL verification suite (`make verify`, 15/15 passing in [test/verification_r
 | Trigger and hard-stop safety | - | - | `ui_in[7]` forces `uio_oe = 0` in 0 clocks; `wf_trigger` sync and dual-edge modes |
 | SAE J2716 SENT TX | 17 | 0 | 56-tick sync pulse and 6 variable-width data nibbles |
 
-Four standalone ASIC-only demos (`make demos`, [demos/run_demos.py](demos/run_demos.py), [demos/demo_results.json](demos/demo_results.json)) run through external pins with zero host bytes during the live phase.
-
-- 10BASE-T Ethernet to WS2812B LED strip bridge (`PEC1` receives Manchester Ethernet, strips the 14-byte header, checks CRC-32, and passes RGB bytes over the ring to `PEC0` driving exact 400 ns / 800 ns WS2812B pulses).
-- Nintendo GameCube / N64 Joybus to UART bridge (`PEC0` polls an open-drain 250 kbps asymmetric 1 µs / 3 µs Joybus controller and bridges the 4-byte response directly to `PEC1` UART TX).
-- Wire-speed ASIC-to-ASIC Manchester protocol fuzzer (`PEC1` injects clean frames, 1-bit CRC faults, and Manchester coding glitches into `PEC0`, which classifies all four cases and recovers).
-- Hitless live role morphing (`PEC0` passively sniffs UART bytes in high-Z until it sees `0xA5`, asserts `EVENT[3]`, and hands bus ownership in 1 clock cycle to pre-loaded `PEC1`, which replies `[CA FE]` with zero bus contention).
-
 Formal verification (`make formal`, SymbiYosys + Bitwuzla, [formal/formal_results.json](formal/formal_results.json)) runs three checks.
 
 1. Unbounded k-induction on `wf_ring_fabric` across all 12 legal `(ring_mode, lane0_slot_mode, lane1_slot_mode)` configurations proves pointer and occupancy bounds, no writes to full rings, no skid-buffer overwrites, universal `anyconst` byte preservation across bank arbitration, skid buffering, and all four FWFT head prefetches, cycle-exact equivalence of `a_tx_avail_q` and `b_tx_avail_q`, and the `almost_full` two-slot lookahead invariant.
 2. Unbounded k-induction on `tt_um_joshua_wireforge` against unconstrained symbolic (`anyseq`) submodules proves that `!rst_n`, `!ena`, `ui_in[7]`, or `stop_sync[1]` forces `uio_oe`, `uio_out`, and `uo_out` to zero, and that active trigger mode never drives `uio[3]`.
 3. A negative mutation control removes the hard-stop tri-state guard and confirms the solver immediately finds a counterexample.
-
-## Streaming benchmarks against PIO
-
-To measure how much the 128-byte on-chip ring helps when a host pauses without DMA, [benchmarks/run_benchmarks.py](benchmarks/run_benchmarks.py) runs 4,096 fresh TX bytes and 4,096 fresh RX bytes of SPI Mode 0 at 60 MHz core clock (30 MHz SCLK) against an instruction-level `rp2040js-1.4.3` PIO state-machine model.
-
-| Scenario (60 MHz core, 30 MHz SPI) | Buffer depth | Cycles | Per-dir MB/s | Errors |
-| --- | ---: | ---: | ---: | ---: |
-| PIO model, continuous host | 16 B | 65,536 | 3.750 | 0 |
-| WireForge, continuous host | 128 B | 65,542 | 3.750 | 0 |
-| PIO model, simultaneous 12.8 µs host pause | 16 B | 153,218 | 1.604 | 0 |
-| WireForge, simultaneous 12.8 µs host pause | 128 B | 66,306 | 3.706 | 0 |
-| WireForge, staggered 12.8 µs host pause | 128 B | 65,914 | 3.728 | 0 |
-
-With a continuous host, both hit full wire rate (3.750 MB/s per direction). Under a 12.8 µs host outage, the 16-byte PIO FIFO starves and drops to 1.604 MB/s, while WireForge stays at 3.706 MB/s (2.31x faster). An equal-depth 128-byte PIO parity model reaches 3.731 MB/s, confirming the gain comes from on-chip buffer depth rather than an artificial clock advantage. On a real RP2040 MCU, system DMA backs the 16-byte PIO FIFO; on a standalone Tiny Tapeout ASIC there is no DMA controller, so on-chip ring depth directly determines jitter tolerance.
 
 ## How WireForge compares to other approaches
 
