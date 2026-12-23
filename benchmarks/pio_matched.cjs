@@ -68,10 +68,17 @@ function run(half,phasePs,bypass=false,stall=0,pack=1,offset=0,period=512,fifoWo
  }
  throw Error('timeout');
 }
-// Same service schedules as the 4,096-byte routed gate run.
-const rows=[3,0,2].map(stall=>{
-  const r=run(1,1,false,stall,4,0,896);
+// Same service schedules as the WireForge 60 MHz rows in run_benchmarks.py:
+// stall 0 = continuous, 2 = simultaneous 768-clk pause per 896, 3 = staggered by 448.
+// fifoWords=4 is the real RP2040 (4 x 32-bit = 16 B per direction).
+// fifoWords=32 is a hypothetical 128 B-per-direction parity model, used only to
+// show that the gap comes from buffer depth.
+const row=(stall,fifoWords)=>{
+  const r=run(1,1,false,stall,4,0,896,fifoWords);
   r.bytes_per_second_each=Math.round(r.bytes*60000000/r.totalCycles);
   return r;
-});
-console.log(JSON.stringify(rows,null,2));
+};
+console.log(JSON.stringify({
+  fifo16:[3,0,2].map(stall=>row(stall,4)),
+  parity128:[3,0,2].map(stall=>row(stall,32)),
+},null,2));

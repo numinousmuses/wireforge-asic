@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-"""WireForge Head-to-Head Matched 4,096-Byte Benchmarks vs Real RP2040 PIO (rp2040js).
+"""WireForge 4,096-byte streaming benchmarks vs RP2040 PIO (rp2040js 1.4.3).
 
-Measures WireForge (100% firmware on unified PEC0 + 128B 4-bank ownership ring)
-against real RP2040 PIO instruction execution across:
-  - Continuous host service
-  - Simultaneous 12.8 us host outages (768-clk pause / 128-clk service at 60 MHz)
-  - Staggered 12.8 us host outages (448-clk RX offset)
-  - Extreme 25.6 us simultaneous host outages (1536-clk pause / 128-clk service)
-  - 100 MHz slow-corner mode (50 MHz 1-bit SPI + 50 MHz 4-bit QSPI = 25 MB/s!)
-All 4,096 TX bytes and 4,096 independent RX bytes are bit-verified on BOTH wire & host!
+WireForge runs SPI firmware on PEC0 with the unified 128 B ring. The RP2040 PIO
+reference is computed live by benchmarks/pio_matched.cjs on the vendored
+rp2040js-1.4.3 emulator when `node` is available (falls back to the checked-in
+benchmarks/pio_live_replay.json otherwise). Matched rows, all at 60 MHz with
+30 MHz SCLK:
+  - continuous host service
+  - simultaneous 12.8 us host outages (768-clk pause / 128-clk service)
+  - staggered 12.8 us host outages (RX schedule offset by 448 clks)
+WireForge-only rows (no PIO counterpart, so no ratio):
+  - extreme 25.6 us outages at 60 MHz
+  - 100 MHz runs. 100 MHz is above the 60 MHz signoff clock and above the
+    slow-corner reg-to-reg limit (63.8 MHz), so these are simulation references.
+Every run checks all 4,096 TX bytes on the wire, all 4,096 RX bytes at the host,
+and that every trigger probe on uio[3] was acknowledged on uio[4].
 """
 
 from __future__ import annotations
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -23,9 +32,11 @@ sys.path.insert(0, str(ROOT / "firmware"))
 import wf_asm as a
 import wf_protocols as proto
 
-CAD_BIN = Path("/Users/joshuaokolo/tools/oss-cad-suite/bin")
-IVERILOG = str(CAD_BIN / "iverilog") if (CAD_BIN / "iverilog").exists() else "iverilog"
-VVP = str(CAD_BIN / "vvp") if (CAD_BIN / "vvp").exists() else "vvp"
+_CAD_BIN = Path(os.environ["OSS_CAD_BIN"]) if os.environ.get("OSS_CAD_BIN") else None
+IVERILOG = str(_CAD_BIN / "iverilog") if _CAD_BIN and (_CAD_BIN / "iverilog").exists() else "iverilog"
+VVP = str(_CAD_BIN / "vvp") if _CAD_BIN and (_CAD_BIN / "vvp").exists() else "vvp"
+BENCH = ROOT / "benchmarks"
+SIGNOFF_MHZ = 60
 
 RTL_FILES = [
     str(ROOT / "src" / "wf_cfg_port.v"),
@@ -241,8 +252,8 @@ module bench_tb;
         while (rx_idx < NBYTES && cyc < 500000) @(posedge clk);
         bench_active = 0;
         repeat (8) @(posedge clk);
-        $display("RESULT cycles=%0d rx_idx=%0d mosi_errs=%0d rx_errs=%0d trig_sent=%0d trig_acked=%0d max_trig_ns=%0.3f",
-                 cyc, rx_idx, mosi_errs, rx_errs, trig_sent, trig_acked, max_trig_ns);
+        $display("RESULT cycles=%0d rx_idx=%0d wire_bytes=%0d mosi_errs=%0d rx_errs=%0d trig_sent=%0d trig_acked=%0d max_trig_ns=%0.3f",
+                 cyc, rx_idx, p_byte, mosi_errs, rx_errs, trig_sent, trig_acked, max_trig_ns);
         $finish;
     end
 endmodule
@@ -256,13 +267,23 @@ endmodule
         if c.returncode != 0:
             raise RuntimeError(f"Compile error for {label}:\n{c.stderr}")
         r = subprocess.run([VVP, str(vvp_p)], capture_output=True, text=True, timeout=180)
-        line = [l for l in r.stdout.splitlines() if l.startswith("RESULT ")][0]
+        lines = [l for l in r.stdout.splitlines() if l.startswith("RESULT ")]
+        if not lines:
+            raise RuntimeError(f"No RESULT line from {label}:\n{r.stdout}\n{r.stderr}")
+        line = lines[0]
         kv = dict(tok.split("=") for tok in line.split()[1:])
         cycles = int(kv["cycles"])
         rx_idx = int(kv["rx_idx"])
         mosi_errs = int(kv["mosi_errs"])
         rx_errs = int(kv["rx_errs"])
-        assert rx_idx == 4096 and mosi_errs == 0 and rx_errs == 0, f"Integrity failure in {label}: {kv}"
+        wire_bytes = int(kv["wire_bytes"])
+        trig_sent = int(kv["trig_sent"])
+        trig_acked = int(kv["trig_acked"])
+        if not (rx_idx == 4096 and wire_bytes == 4096 and mosi_errs == 0 and rx_errs == 0):
+            raise RuntimeError(f"Integrity failure in {label}: {kv}")
+        # A probe still in flight when the run ends may be unacknowledged.
+        if trig_sent == 0 or trig_sent - trig_acked > 1:
+            raise RuntimeError(f"Trigger probes lost in {label}: {kv}")
         bps = 4096.0 * (clk_mhz * 1e6) / cycles
         return {
             "label": label,
@@ -271,57 +292,94 @@ endmodule
             "cycles": cycles,
             "bytes_per_sec": round(bps, 1),
             "mb_per_sec": round(bps / 1e6, 3),
-            "trig_acked": int(kv["trig_acked"]),
+            "trig_sent": trig_sent,
+            "trig_acked": trig_acked,
             "max_trig_ns": float(kv["max_trig_ns"]),
             "mosi_errs": mosi_errs,
             "rx_errs": rx_errs,
         }
 
 
+def load_pio_reference() -> tuple[dict, str]:
+    """Run the RP2040 PIO model live, or fall back to the checked-in replay."""
+    replay = BENCH / "pio_live_replay.json"
+    node = shutil.which("node")
+    tgz = BENCH / "rp2040js-1.4.3.tgz"
+    if node and tgz.exists():
+        with tempfile.TemporaryDirectory(prefix="wf_rp2040js_") as td:
+            with tarfile.open(tgz) as tf:
+                tf.extractall(td, filter="data")
+            env = dict(os.environ, RP2040JS=str(Path(td) / "package"))
+            r = subprocess.run([node, "pio_matched.cjs"], cwd=BENCH, env=env,
+                               capture_output=True, text=True, timeout=300)
+            if r.returncode != 0:
+                raise RuntimeError(f"pio_matched.cjs failed:\n{r.stderr}")
+            data = json.loads(r.stdout)
+        replay.write_text(json.dumps(data, indent=2) + "\n")
+        return data, "live rp2040js-1.4.3 run"
+    return json.loads(replay.read_text()), f"replay of {replay.name} (node not found)"
+
+
+def pio_row(rows: list, stall: int) -> dict:
+    r = next(x for x in rows if x["stall"] == stall)
+    return {"cycles": r["totalCycles"], "bps": float(r["bytes_per_second_each"])}
+
+
 def main() -> int:
-    # Exact RP2040 PIO reference numbers from vendored rp2040js-1.4.3 matched benchmark (60 MHz / 30 MHz SCLK):
+    pio, pio_src = load_pio_reference()
+    # stall codes in pio_matched.cjs: 0 continuous, 2 simultaneous, 3 staggered
     pio_ref = {
-        "cont_60":     {"cycles": 65536,  "bps": 3750000.0},
-        "sim12p8_60":  {"cycles": 153218, "bps": 1603989.0},
-        "stag12p8_60": {"cycles": 152772, "bps": 1608672.0},
+        "cont_60":     pio_row(pio["fifo16"], 0),
+        "sim12p8_60":  pio_row(pio["fifo16"], 2),
+        "stag12p8_60": pio_row(pio["fifo16"], 3),
     }
-    # Prior 78-slot hardcoded stream_lane reference (60 MHz / 30 MHz SCLK):
-    prior78_ref = {
-        "cont_60":     3749771.0,
-        "sim12p8_60":  3706452.0,
-        "stag12p8_60": 3728495.0,
+    pio_parity = {
+        "cont_60":     pio_row(pio["parity128"], 0),
+        "sim12p8_60":  pio_row(pio["parity128"], 2),
+        "stag12p8_60": pio_row(pio["parity128"], 3),
     }
 
-    runs = [
-        # 1. Exact 60 MHz matched apples-to-apples vs RP2040 PIO & prior 78-slot
-        run_wireforge_4096("WF 60MHz SPI (Continuous)",          60,  False, 128, 0,    0,   a.TRIG_DUAL_EDGE),
-        run_wireforge_4096("WF 60MHz SPI (Simul 12.8us gap)",    60,  False, 128, 768,  0,   a.TRIG_DUAL_EDGE),
-        run_wireforge_4096("WF 60MHz SPI (Stagger 12.8us gap)",  60,  False, 128, 768,  448, a.TRIG_DUAL_EDGE),
-        run_wireforge_4096("WF 60MHz SPI (Extreme 25.6us gap)",  60,  False, 128, 1536, 0,   a.TRIG_DUAL_EDGE),
-        # 2. Perfmaxxed 100 MHz slow-corner mode (50 MHz 1-bit SPI + 50 MHz 4-bit QSPI!)
-        run_wireforge_4096("WF 100MHz SPI (Continuous)",         100, False, 128, 0,    0,   a.TRIG_DUAL_EDGE),
-        run_wireforge_4096("WF 100MHz SPI (Simul 12.8us gap)",   100, False, 128, 1280, 0,   a.TRIG_DUAL_EDGE),
-        run_wireforge_4096("WF 100MHz SPI (Stagger 12.8us gap)", 100, False, 128, 1280, 704, a.TRIG_SYNC_FAST),
-        run_wireforge_4096("WF 100MHz QSPI 4-bit (Continuous)",  100, True,  128, 0,    0,   a.TRIG_SYNC_FAST),
+    # (label, clk_mhz, qspi, service, pause, rx_offset, trig_mode, matched PIO key or None)
+    plan = [
+        ("WF 60MHz SPI (Continuous)",          60,  False, 128, 0,    0,   a.TRIG_DUAL_EDGE, "cont_60"),
+        ("WF 60MHz SPI (Simul 12.8us gap)",    60,  False, 128, 768,  0,   a.TRIG_DUAL_EDGE, "sim12p8_60"),
+        ("WF 60MHz SPI (Stagger 12.8us gap)",  60,  False, 128, 768,  448, a.TRIG_DUAL_EDGE, "stag12p8_60"),
+        ("WF 60MHz SPI (Extreme 25.6us gap)",  60,  False, 128, 1536, 0,   a.TRIG_DUAL_EDGE, None),
+        ("WF 60MHz QSPI 4-bit (Continuous)",   60,  True,  128, 0,    0,   a.TRIG_SYNC_FAST, None),
+        # Above the 60 MHz signoff clock: simulation references only.
+        ("WF 100MHz SPI (Continuous, sim-only)",         100, False, 128, 0,    0,   a.TRIG_DUAL_EDGE, None),
+        ("WF 100MHz SPI (Simul 12.8us gap, sim-only)",   100, False, 128, 1280, 0,   a.TRIG_DUAL_EDGE, None),
+        ("WF 100MHz SPI (Stagger 12.8us gap, sim-only)", 100, False, 128, 1280, 704, a.TRIG_SYNC_FAST, None),
+        ("WF 100MHz QSPI 4-bit (Continuous, sim-only)",  100, True,  128, 0,    0,   a.TRIG_SYNC_FAST, None),
     ]
+    runs = []
+    for label, mhz, qspi, svc, pause, off, trig, key in plan:
+        r = run_wireforge_4096(label, mhz, qspi, svc, pause, off, trig)
+        r["signoff_clock"] = (mhz == SIGNOFF_MHZ)
+        r["pio_key"] = key
+        r["vs_pio_60"] = round(r["bytes_per_sec"] / pio_ref[key]["bps"], 2) if key else None
+        r["vs_pio_parity128_60"] = round(r["bytes_per_sec"] / pio_parity[key]["bps"], 2) if key else None
+        runs.append(r)
 
-    print(f"\n{'Scenario':<38} {'Clk':>4} {'Cycles':>8} {'MB/s':>8} {'vs PIO':>8} {'MaxTrig':>9} {'Errs':>5}")
-    print("-" * 88)
+    print(f"\nPIO reference: {pio_src}")
+    for k in pio_ref:
+        print(f"  PIO 16B {k:<12} {pio_ref[k]['bps'] / 1e6:6.3f} MB/s   PIO 128B parity {pio_parity[k]['bps'] / 1e6:6.3f} MB/s")
+    print(f"\n{'Scenario':<46} {'Clk':>4} {'Cycles':>8} {'MB/s':>8} {'vs PIO':>8} {'MaxTrig':>9} {'Errs':>5}")
+    print("-" * 96)
     for r in runs:
-        if "Continuous" in r["label"]:
-            vs_pio = r["bytes_per_sec"] / pio_ref["cont_60"]["bps"]
-        elif "Stagger" in r["label"]:
-            vs_pio = r["bytes_per_sec"] / pio_ref["stag12p8_60"]["bps"]
-        else:
-            vs_pio = r["bytes_per_sec"] / pio_ref["sim12p8_60"]["bps"]
-        r["vs_pio_60"] = round(vs_pio, 2)
+        ratio = f"{r['vs_pio_60']:>7.2f}x" if r["vs_pio_60"] is not None else f"{'-':>8}"
         print(
-            f"{r['label']:<38} {r['clk_mhz']:>3}M {r['cycles']:>8d} {r['mb_per_sec']:>8.3f} "
-            f"{vs_pio:>7.2f}x {r['max_trig_ns']:>7.2f}ns {r['mosi_errs']+r['rx_errs']:>5d}"
+            f"{r['label']:<46} {r['clk_mhz']:>3}M {r['cycles']:>8d} {r['mb_per_sec']:>8.3f} "
+            f"{ratio} {r['max_trig_ns']:>7.2f}ns {r['mosi_errs']+r['rx_errs']:>5d}"
         )
 
-    out = ROOT / "benchmarks" / "wireforge_benchmarks.json"
-    out.write_text(json.dumps({"wireforge_runs": runs, "pio_60mhz_ref": pio_ref, "prior78_60mhz_ref": prior78_ref}, indent=2))
+    out = BENCH / "wireforge_benchmarks.json"
+    out.write_text(json.dumps({
+        "pio_reference_source": pio_src,
+        "wireforge_runs": runs,
+        "pio_60mhz_ref": pio_ref,
+        "pio_60mhz_parity128_ref": pio_parity,
+    }, indent=2) + "\n")
     print(f"\nSaved benchmark report to {out}")
     return 0
 
