@@ -9,8 +9,11 @@ Drives tt_um_joshua_wireforge on a real Tiny Tapeout RP2350 demo board:
      loads firmware, pushes TX bytes, pops RX bytes, and reads sticky hardware
      error telemetry (overrun, underrun, bit-stuff error, reflex error) cleanly!
 
-Compatible with Tiny Tapeout's `ttboard.demoboard.DemoBoard` MicroPython API
-AND includes a pure-Python dry-run backend for desktop testing.
+Uses the Tiny Tapeout `ttboard.demoboard.DemoBoard` MicroPython API
+(input_byte, output_byte, clock_project_once/stop/PWM, reset_project).
+test/test.py::test_rp2350_driver_slow_host_spi runs this file unmodified against
+the RTL (and the gate-level netlist under GATES=yes) through a fake DemoBoard
+that inserts ~250 ns of host latency between pin accesses.
 """
 
 from __future__ import annotations

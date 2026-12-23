@@ -9,7 +9,7 @@ from pathlib import Path
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, RisingEdge, Timer
+from cocotb.triggers import ClockCycles, RisingEdge, Timer, with_timeout
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "firmware"))
@@ -40,7 +40,7 @@ async def reset_dut(dut):
     await ClockCycles(dut.clk, 4)
 
 
-@cocotb.test()
+@cocotb.test(timeout_time=2, timeout_unit="ms")
 async def test_reset_and_hard_stop_safety(dut):
     """Verify uio_oe == 0 under reset AND immediate async hard-stop inhibit."""
     cocotb.start_soon(Clock(dut.clk, 16.6, unit="ns").start())  # 60 MHz
@@ -62,7 +62,7 @@ async def test_reset_and_hard_stop_safety(dut):
     assert int(dut.uio_oe.value) == 0, f"Hard-stop failed to tri-state uio_oe immediately! got {int(dut.uio_oe.value):02x}"
 
 
-@cocotb.test()
+@cocotb.test(timeout_time=2, timeout_unit="ms")
 async def test_spi_mode0_full_duplex_pins_only(dut):
     """Load SPI Mode 0 firmware through pins and stream 4 full-duplex bytes against a Python SPI peer."""
     cocotb.start_soon(Clock(dut.clk, 16.6, unit="ns").start())  # 60 MHz
@@ -130,14 +130,16 @@ async def test_spi_mode0_full_duplex_pins_only(dut):
             break
 
     dut.ui_in.value = 0
-    await peer_task
+    assert tx_i == len(tx_nibs), f"Host TX stalled: {tx_i}/{len(tx_nibs)} nibbles accepted"
+    assert len(rx_nibs) == len(tx_nibs), f"Host RX stalled: {len(rx_nibs)}/{len(tx_nibs)} nibbles received"
+    await with_timeout(peer_task, 10, "us")
 
     host_rx = [(rx_nibs[2 * i] << 4) | rx_nibs[2 * i + 1] for i in range(len(tx_bytes))]
     assert slave_rx == tx_bytes, f"SPI MOSI mismatch: got {[hex(x) for x in slave_rx]} exp {[hex(x) for x in tx_bytes]}"
     assert host_rx == slave_tx, f"SPI MISO mismatch: got {[hex(x) for x in host_rx]} exp {[hex(x) for x in slave_tx]}"
 
 
-@cocotb.test()
+@cocotb.test(timeout_time=2, timeout_unit="ms")
 async def test_slow_host_and_telemetry_pins_only(dut):
     """Verify slow_host_mode (multi-cycle async RP2350 strobes) & sticky telemetry strictly via external pins."""
     cocotb.start_soon(Clock(dut.clk, 16.6, unit="ns").start())  # 60 MHz
@@ -190,3 +192,144 @@ async def test_slow_host_and_telemetry_pins_only(dut):
     await ClockCycles(dut.clk, 2)
     await Timer(1, unit="ns")
     assert ((int(dut.uo_out.value) >> 6) & 3) == 0, f"Expected errors cleared, got uo={int(dut.uo_out.value):02x}"
+
+
+# ---------------------------------------------------------------------------
+# RP2350 demo-board host driver (host/rp2350_driver.py) against the real design.
+# The driver is blocking MicroPython-style code, so it runs in a cocotb bridge
+# thread. FakeDemoBoard maps the ttboard DemoBoard calls it uses onto the DUT
+# pins and adds a fixed delay after every pin access to model a slow host.
+# ---------------------------------------------------------------------------
+sys.path.insert(0, str(ROOT / "host"))
+from rp2350_driver import WireForgeRP2350  # noqa: E402
+from cocotb._bridge import bridge, resume  # noqa: E402
+
+HOST_LATENCY_NS = 250  # ~15 core clocks at 60 MHz between host pin accesses
+
+
+class FakeDemoBoard:
+    def __init__(self, dut):
+        self.dut = dut
+        self.pwm_hz = None
+
+    @resume
+    async def _write_ui(self, val):
+        self.dut.ui_in.value = val
+        await Timer(HOST_LATENCY_NS, unit="ns")
+
+    @resume
+    async def _read_uo(self):
+        await Timer(HOST_LATENCY_NS, unit="ns")
+        return int(self.dut.uo_out.value)
+
+    @resume
+    async def _step(self):
+        self.dut.clk.value = 1
+        await Timer(20, unit="ns")
+        self.dut.clk.value = 0
+        await Timer(20, unit="ns")
+
+    @resume
+    async def _set_rst(self, asserted):
+        self.dut.rst_n.value = 0 if asserted else 1
+        await Timer(5, unit="ns")
+
+    @resume
+    async def _start_pwm(self, hz):
+        cocotb.start_soon(Clock(self.dut.clk, round(1e9 / hz, 1), unit="ns").start())
+        await Timer(100, unit="ns")
+
+    # ttboard DemoBoard surface used by the driver
+    @property
+    def input_byte(self):
+        return int(self.dut.ui_in.value)
+
+    @input_byte.setter
+    def input_byte(self, val):
+        self._write_ui(val)
+
+    @property
+    def output_byte(self):
+        return self._read_uo()
+
+    def clock_project_once(self):
+        self._step()
+
+    def clock_project_stop(self):
+        pass
+
+    def reset_project(self, asserted):
+        self._set_rst(asserted)
+
+    def clock_project_PWM(self, hz):
+        self.pwm_hz = hz
+        self._start_pwm(hz)
+
+
+async def spi_mode0_peer(dut, slave_tx, slave_rx):
+    """SPI mode 0 target on uio_out[0]=SCLK, uio_out[1]=MOSI, uio_in[2]=MISO."""
+    prev_sclk = 0
+    for tx_val in slave_tx:
+        rx_val = 0
+        bit_pos = 7
+        dut.uio_in.value = ((tx_val >> 7) & 1) << 2
+        while bit_pos >= 0:
+            await RisingEdge(dut.clk)
+            await Timer(1, unit="ns")
+            cur_sclk = int(dut.uio_out.value) & 1
+            mosi = (int(dut.uio_out.value) >> 1) & 1
+            if cur_sclk == 1 and prev_sclk == 0:
+                rx_val = (rx_val << 1) | mosi
+                bit_pos -= 1
+            elif cur_sclk == 0 and prev_sclk == 1 and bit_pos >= 0:
+                dut.uio_in.value = ((tx_val >> bit_pos) & 1) << 2
+            prev_sclk = cur_sclk
+        slave_rx.append(rx_val)
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def test_rp2350_driver_slow_host_spi(dut):
+    """Run host/rp2350_driver.py unmodified: stepped-clock bring-up, slow_host_mode, SPI stream, telemetry, hard stop."""
+    dut.clk.value = 0
+    dut.ena.value = 1
+    dut.ui_in.value = 0
+    dut.uio_in.value = 0
+    dut.rst_n.value = 1
+    board = FakeDemoBoard(dut)
+    host = WireForgeRP2350(board, clk_hz=60_000_000)
+
+    tx_bytes = bytes([0xA5, 0x3C, 0x7E, 0x19, 0x00, 0xFF])
+    slave_tx = [0x5A, 0xC3, 0x81, 0xE6, 0x55, 0x0F]
+    slave_rx = []
+
+    @bridge
+    def bring_up():
+        host.init_and_enable_slow_host()
+        prog = proto.spi_stream_controller(mode=0, lane=0, sync_bypass=True)
+        host.load_commands(prog.to_commands())
+
+    await bring_up()
+    assert board.pwm_hz == 60_000_000
+
+    peer = cocotb.start_soon(spi_mode0_peer(dut, slave_tx, slave_rx))
+
+    @bridge
+    def stream():
+        host.send_cmd(a.global_ctrl_cmd(pec0_run=True, ring_mode=a.RING_UNIFIED_128))
+        host.push_bytes(tx_bytes)
+        return host.pop_bytes(len(tx_bytes)), host.read_diagnostics()
+
+    host_rx, diag = await stream()
+    await with_timeout(peer, 10, "us")
+
+    assert slave_rx == list(tx_bytes), f"MOSI mismatch: {[hex(x) for x in slave_rx]}"
+    assert list(host_rx) == slave_tx, f"MISO mismatch: {[hex(x) for x in host_rx]}"
+    assert not diag["pec0_err_any"] and not diag["pec1_err_any"], f"Unexpected sticky errors: {diag}"
+    assert (int(dut.uio_oe.value) & 0x3) == 0x3, "PEC0 should be driving SCLK and MOSI"
+
+    @bridge
+    def stop():
+        host.hard_stop(True)
+
+    await stop()
+    assert int(dut.uio_oe.value) == 0, f"hard_stop did not tri-state uio: oe={int(dut.uio_oe.value):02x}"
