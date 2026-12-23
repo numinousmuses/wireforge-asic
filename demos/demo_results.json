@@ -1,25 +1,217 @@
 {
   "all_passed": true,
+  "clk_mhz": 60.0,
   "demos": [
     {
-      "demo": "10BASE-T Ethernet -> WS2812B LED Strip (Zero-Copy Bridge)",
+      "demo": "10BASE-T Ethernet (10 Mb/s) -> WS2812B LED strip (zero-copy bridge)",
       "passed": true,
-      "detail": "PASS: ETH->WS2812B zero-copy bridge (14B hdr stripped, CRC32=OK, 3 RGB LEDs exact, T0H=400-400ns T1H=800-800ns, 0 host bytes)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo1_eth_ws2812b_zo_k4nhr/tb.sv:822: $finish called at 145695000 (1ps)"
+      "clk_mhz": 60.0,
+      "detail": "PASS: 10BASE-T 10 Mb/s (50.000 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes\nPHY sweep (phase x ppm x jitter): 24/24 passed",
+      "phy_sweep": [
+        {
+          "phase_ns": 0.0,
+          "ppm": -100.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.005 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 0.0,
+          "ppm": -100.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.005 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 0.0,
+          "ppm": 0.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.000 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 0.0,
+          "ppm": 0.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.000 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 0.0,
+          "ppm": 100.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (49.995 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 0.0,
+          "ppm": 100.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (49.995 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 4.2,
+          "ppm": -100.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.005 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 4.2,
+          "ppm": -100.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.005 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 4.2,
+          "ppm": 0.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.000 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 4.2,
+          "ppm": 0.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.000 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 4.2,
+          "ppm": 100.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (49.995 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 4.2,
+          "ppm": 100.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (49.995 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 8.3,
+          "ppm": -100.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.005 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 8.3,
+          "ppm": -100.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.005 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 8.3,
+          "ppm": 0.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.000 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 8.3,
+          "ppm": 0.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.000 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 8.3,
+          "ppm": 100.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (49.995 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 8.3,
+          "ppm": 100.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (49.995 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 12.5,
+          "ppm": -100.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.005 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 12.5,
+          "ppm": -100.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.005 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 12.5,
+          "ppm": 0.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.000 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 12.5,
+          "ppm": 0.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (50.000 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 12.5,
+          "ppm": 100.0,
+          "jitter_ns": 0.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (49.995 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        },
+        {
+          "phase_ns": 12.5,
+          "ppm": 100.0,
+          "jitter_ns": 8.0,
+          "passed": true,
+          "detail": "PASS: 10BASE-T 10 Mb/s (49.995 ns half-bits) -> WS2812B: 14B header stripped, CRC-32 OK, 3 LEDs [00ff00 aa0055 42e719] exact, T0H=399.98-399.98 T1H=799.97-799.97 T0L=849.97-866.63 T1L=449.98-466.65 ns, reset>=50 us, 0 host bytes"
+        }
+      ]
     },
     {
-      "demo": "Nintendo GameCube/N64 Joybus -> UART Zero-Copy Bridge",
+      "demo": "Nintendo Joybus (250 kb/s) -> 10 Mbaud UART (zero-copy bridge)",
       "passed": true,
-      "detail": "PASS: Nintendo Joybus (poll=0x01) -> 10 Mbaud UART zero-copy bridge decoded [90 30 40 E0] (0 host bytes)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo2_joybus_uart_p24hzqxl/tb.sv:245: $finish called at 223355000 (1ps)"
+      "clk_mhz": 60.0,
+      "detail": "PASS: Joybus poll 0x01 (1 us LOW=999.96 ns, 3 us LOW=2999.88 ns, bit=3999.84 ns, stop=999.96 ns) -> reply [90 30 40 e0] -> 10 Mbaud 8N1 UART (edges on 100.0 ns grid, max dev 0.036 ns), 0 host bytes"
     },
     {
-      "demo": "Wire-Speed ASIC-to-ASIC Protocol Fuzzer & Fault Injector",
+      "demo": "ASIC-to-ASIC 10 Mb/s Manchester fault injector -> CRC-32 / violation monitor",
       "passed": true,
-      "detail": "PASS: ASIC-to-ASIC Fuzzer 4/4 exact: Clean(90) -> CRC_Fault(10) -> Manch_Glitch(50) -> Recovery(90)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo3_fuzzer_1cdl19ap/tb.sv:396: $finish called at 95740000 (1ps)"
+      "clk_mhz": 60.0,
+      "detail": "PASS: 10 Mb/s ASIC-to-ASIC fault injector 4/4: clean(90) -> 1-bit FCS fault(10) -> Manchester violation at bit 96(50) -> recovery(90); wire edges on 50 ns grid (max dev 0.510 ns), FCS matches IEEE CRC-32"
     },
     {
-      "demo": "Hitless Live Role Morphing (Passive Sniffer -> Active Responder)",
+      "demo": "Hitless live role morphing (passive 10 Mbaud sniffer -> active responder)",
       "passed": true,
-      "detail": "PASS: Hitless role morph (Sniffer->Responder): sniffed [11 22 A5], atomic handoff=1 clk (10 ns), 0 contention, active reply [CA FE]!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_demo4_hitless_036fsi5a/tb.sv:234: $finish called at 11340000 (1ps)"
+      "clk_mhz": 60.0,
+      "detail": "PASS: hitless role swap: sniffed [11 22 A5] at 10 Mbaud (back-to-back), EVENT[3] -> swap in 1 clk (16.67 ns @ 60 MHz), 0 contention, reply [CA FE] at 10 Mbaud (grid dev 0.028 ns), reply START 324.5 ns after the 0xA5 STOP bit began"
+    },
+    {
+      "demo": "Negative controls (checks must be able to fail)",
+      "passed": true,
+      "detail": "caught: demo 1 with one flipped header bit must fail the CRC-32 check -> FAIL: Ethernet CRC-32 check failed (pec1_done=1 crc_ok=0)\ncaught: demo 2 with one host byte strobed onto ui_in mid-run must fail the 0-host-bytes check -> FAIL: host traffic during live window: ui_in edges=3 tx nibbles=0 rx nibbles=0 cmds=0",
+      "controls": [
+        {
+          "control": "demo 1 with one flipped header bit must fail the CRC-32 check",
+          "caught": true,
+          "detail": "FAIL: Ethernet CRC-32 check failed (pec1_done=1 crc_ok=0)"
+        },
+        {
+          "control": "demo 2 with one host byte strobed onto ui_in mid-run must fail the 0-host-bytes check",
+          "caught": true,
+          "detail": "FAIL: host traffic during live window: ui_in edges=3 tx nibbles=0 rx nibbles=0 cmds=0"
+        }
+      ]
     }
   ]
 }

@@ -1,80 +1,81 @@
 {
   "all_passed": true,
+  "f_clk_mhz": 60.0,
   "results": [
     {
-      "test": "SPI Modes 0-3 (50 MHz SCLK)",
+      "test": "SPI Modes 0-3 (30 MHz SCLK = f_clk/2, 3.75 MB/s)",
       "passed": true,
-      "detail": "PASS: SPI mode 0 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m0_hnawgpbw/tb.sv:211: $finish called at 3795000 (1ps) | PASS: SPI mode 1 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m1_zytbv76b/tb.sv:211: $finish called at 3795000 (1ps) | PASS: SPI mode 2 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m2__3p2vu3_/tb.sv:211: $finish called at 3795000 (1ps) | PASS: SPI mode 3 16B full-duplex bit-exact (edges=128)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_spi_m3_wilpb3ae/tb.sv:211: $finish called at 3795000 (1ps)"
+      "detail": "PASS: SPI mode 0 16B full-duplex bit-exact, 128 SCLK edges, period 33.332 ns = 30.001 MHz (f_clk/2, no bubbles) | PASS: SPI mode 1 16B full-duplex bit-exact, 128 SCLK edges, period 33.332 ns = 30.001 MHz (f_clk/2, no bubbles) | PASS: SPI mode 2 16B full-duplex bit-exact, 128 SCLK edges, period 33.332 ns = 30.001 MHz (f_clk/2, no bubbles) | PASS: SPI mode 3 16B full-duplex bit-exact, 128 SCLK edges, period 33.332 ns = 30.001 MHz (f_clk/2, no bubbles)"
     },
     {
-      "test": "SPI DUPLEX +1-clk Sample Delay (30 MHz + 20 ns RT)",
+      "test": "SPI Duplex +1-clk Sample Delay (30 MHz SCLK + 20 ns RT)",
       "passed": true,
-      "detail": "without_delay=(FAIL: dup_delay=0 mismatches=16/16 @ 20ns RT) | with_delay=(PASS: dup_delay=1 16/16 exact @ 30MHz SCLK + 20ns RT)"
+      "detail": "without_delay=(FAIL: dup_delay=0 mismatches=16/16 @ 20 ns RT) | with_delay=(PASS: dup_delay=1 16/16 exact @ 30.001 MHz SCLK + 20 ns RT)"
     },
     {
-      "test": "4-Bit Quad-SPI (25.0 MB/s)",
+      "test": "4-Bit Quad-SPI (30 MHz SCLK, 15.0 MB/s)",
       "passed": true,
-      "detail": "PASS: QSPI 32B 4-bit @ 50MHz SCLK (span_ns=1260 -> 25.0 MB/s)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_qspi_onfj6uxq/tb.sv:200: $finish called at 3085000 (1ps)"
+      "detail": "PASS: QSPI 32B 4-bit bit-exact, SCLK 30.001 MHz, span 2099.916 ns -> 15.001 MB/s"
     },
     {
-      "test": "Concurrent UART TX + RX (10 Mbaud)",
+      "test": "Concurrent UART TX + RX (10 Mbaud, async sender +-2%)",
       "passed": true,
-      "detail": "PASS: Concurrent 10 Mbaud UART TX (PEC0) -> UART RX (PEC1) 8B exact\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_uart_txrx_f75x05ub/tb.sv:168: $finish called at 10690000 (1ps)"
+      "detail": "PASS: TX 8B @ 10 Mbaud (6 clk/bit, 38 edges within 0.036 ns of 100 ns grid) + RX 8B from async sender @ 10.00 Mbaud (+0.0% baud, 100.000 ns/bit), 1 stop bit, 2-FF sync | PASS: TX 8B @ 10 Mbaud (6 clk/bit, 38 edges within 0.036 ns of 100 ns grid) + RX 8B from async sender @ 10.20 Mbaud (+2.0% baud, 98.039 ns/bit), 1 stop bit, 2-FF sync | PASS: TX 8B @ 10 Mbaud (6 clk/bit, 38 edges within 0.036 ns of 100 ns grid) + RX 8B from async sender @ 9.80 Mbaud (-2.0% baud, 102.041 ns/bit), 1 stop bit, 2-FF sync"
     },
     {
-      "test": "I2C Open-Drain + Clock Stretching",
+      "test": "I2C Open-Drain 400 kHz + 1 MHz, Clock Stretching, ACK/NACK",
       "passed": true,
-      "detail": "PASS: I2C open-drain + 120-clk target clock stretch + ACK=0 + START/STOP exact\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_i2c_stretch_ptkeyn0g/tb.sv:206: $finish called at 11195000 (1ps)"
+      "detail": "PASS: I2C 400kHz_ack: A6 bit-exact, ACK=0, f_SCL=400.02 kHz, tLOW=1383.3 tHIGH=1116.5 tHD;STA=1116.6 tSU;STO=1116.6 tSU;DAT=1349.9 ns, stretch held SCL low 3000.0 ns | PASS: I2C 1000kHz_ack: A6 bit-exact, ACK=0, f_SCL=1000.04 kHz, tLOW=550.0 tHIGH=449.9 tHD;STA=450.0 tSU;STO=450.0 tSU;DAT=516.6 ns, stretch held SCL low 1500.0 ns | PASS: I2C 400kHz_nack: A6 bit-exact, ACK=1, f_SCL=400.02 kHz, tLOW=1383.3 tHIGH=1116.5 tHD;STA=1116.6 tSU;STO=1116.6 tSU;DAT=1349.9 ns, stretch held SCL low 3000.0 ns"
     },
     {
-      "test": "Concurrent USB FS + 10BASE-T ETH + Neg CRC",
+      "test": "Concurrent USB FS 12 Mbps + 10BASE-T 10 Mbps ETH + Neg CRC",
       "passed": true,
-      "detail": "PASS: Concurrent 100%-firmware USB FS (K=6 unstuff + CRC16=OK) + 10BASE-T ETH (Manchester + SFD + CRC32=OK)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_usb_eth_concurrent_9mmtu0jb/tb.sv:802: $finish called at 32500000 (1ps) | PASS: Negative control rejected 1-bit flipped Ethernet CRC-32 (crc_ok=0)\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_eth_neg_crc_7n3l3ey4/tb.sv:627: $finish called at 27595000 (1ps)"
+      "detail": "PASS: USB FS 12.000 Mbps (5 clk/bit, +-3.5 ns jitter) + 10BASE-T 10 Mbps (3 clk/half-bit, +-5.0 ns jitter) concurrent: 5/5 phase sets | PASS: 10BASE-T 512B frames at -100/0/+100 ppm x 2 phases, +-8.0 ns jitter: 6/6 | PASS: eth10_neg_crc 20B bit-exact, crc_ok=0 (negative control) | CHARACTERIZATION (not gated) 10BASE-T 128B jitter limit at 60 MHz: +-10 ns: 1/2, +-12 ns: 1/2"
     },
     {
       "test": "Unlocked 12.000 Mbps USB FS @ 60 MHz (+-2500 ppm, 2-FF Sync)",
       "passed": true,
-      "detail": "PASS: Unlocked 12.000 Mbps USB FS @ 60 MHz (+-2500 ppm, 2-FF syncs ON): 33/33 bit-exact!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_usb_ppm_57w7ui2u/tb.sv:198: $finish called at 430066130 (1ps)"
+      "detail": "PASS: Unlocked 12.000 Mbps USB FS @ 60 MHz (5 clk/bit; -2500/0/+2500 ppm x 11 phases, 2-FF syncs ON): 33/33 bit-exact, CRC16 ok"
     },
     {
-      "test": "ISO 11898 CAN 2.0A Bit-Stuffing + CRC-15",
+      "test": "ISO 11898 CAN 2.0A 1 Mbps Bit-Stuffing + CRC-15",
       "passed": true,
-      "detail": "PASS: ISO 11898 CAN 2.0A bit-stuffing (max_run<=5) + 15-bit CRC-15 exact on 3/3 adversarial payloads"
+      "detail": "PASS: ISO 11898 CAN 2.0A @ 1 Mbps (60 clk/bit) bit-stuffing (max_run<=5) + CRC-15 exact on 3/3 adversarial payloads | PASS: CAN payload 0 (51 stuffed bits @ 1.0000 Mbps, 18 edges on grid, max_run=5, CRC15=0x7869) | PASS: CAN payload 1 (51 stuffed bits @ 1.0000 Mbps, 28 edges on grid, max_run=5, CRC15=0x6fde) | PASS: CAN payload 2 (54 stuffed bits @ 1.0000 Mbps, 22 edges on grid, max_run=5, CRC15=0x500c)"
     },
     {
-      "test": "Zero-Copy Hardware Bridge (UART->SPI)",
+      "test": "Zero-Copy Hardware Bridge (10 Mbaud UART -> 30 MHz SPI)",
       "passed": true,
-      "detail": "PASS: Zero-copy UART->SPI hardware bridge transferred 8B with ZERO host CPU!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_zero_copy_bridge_kdv3tnlr/tb.sv:186: $finish called at 11155000 (1ps)"
+      "detail": "PASS: Zero-copy bridge: 8B 10 Mbaud UART (async sender, 1 stop bit, 2-FF sync) -> SPI @ 30.001 MHz SCLK, 0 host bytes"
     },
     {
-      "test": "Stateful Quadrature @ 100M pairs/s",
+      "test": "Stateful Quadrature @ 60M pairs/s (1 pair/clk)",
       "passed": true,
-      "detail": "PASS: Stateful quadrature 100M pairs/s (1 pair/clk, filtered idle + illegal jump)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_quadrature_100m_071mwjvb/tb.sv:165: $finish called at 2310000 (1ps)"
+      "detail": "PASS: Stateful quadrature: 18 pairs in 299.988 ns = 60.00 M pairs/s (1 pair/clk), 16 legal steps decoded, idle + illegal jump filtered"
     },
     {
-      "test": "Multi-Mode Trigger + Hard-Stop Safety",
+      "test": "Trigger Latency (sync <=1T, dual-edge <=1.5T, 2-FF <=2T) + Hard-Stop",
       "passed": true,
-      "detail": "PASS: Trigger sync=5ns, dual-edge-async=8ns, hard_stop immediate tri-state OK\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_trig_stop_eee9_3g1/tb.sv:150: $finish called at 837000 (1ps)"
+      "detail": "PASS: Trigger latency over 16 phases @ T=16.666 ns: sync 0.66..16.28 ns (<=1T), dual-edge 8.99..24.61 ns (<=1.5T), 2-FF 17.32..32.95 ns (<=2T), all exact; hard_stop tri-states within 1 ns"
     },
     {
-      "test": "Slow-Host RP2350 Multi-Cycle Async Strobe Mode",
+      "test": "Slow-Host RP2350 Async Strobe Mode (150 ns strobes)",
       "passed": true,
-      "detail": "PASS: slow_host_mode=1 (RP2350 multi-cycle async strobes) loaded FW + streamed 8/8B SPI exact\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_slow_host_d__nncwz/tb.sv:205: $finish called at 13915000 (1ps)"
+      "detail": "PASS: slow_host_mode=1: async host (151.7 ns strobes, 68.9 ns gaps, unaligned) loaded FW + streamed 8/8B 30 MHz SPI exact"
     },
     {
       "test": "Sticky Hardware Telemetry & Error Clear",
       "passed": true,
-      "detail": "PASS: Sticky hardware telemetry (tx_underrun=1, rx_overrun=1, err_any=1, err_clear->0) verified\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_sticky_telemetry_4v4ehjhk/tb.sv:147: $finish called at 5185000 (1ps)"
+      "detail": "PASS: Sticky hardware telemetry (tx_underrun=1, rx_overrun=1, err_any=1, err_clear->0) verified"
     },
     {
       "test": "12-Mode Constrained-Random FWFT Ring + Skid Stress",
       "passed": true,
-      "detail": "PASS: 12-mode constrained-random ring stress verified 2212 bytes bit-exact (skid_hits=11)!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_ring_rand_hfgf7jbp/tb.sv:135: $finish called at 42355000 (1ps)"
+      "detail": "PASS: 12-mode constrained-random ring stress verified 2212 bytes bit-exact (skid_hits=11)!"
     },
     {
-      "test": "Post-Freeze Unseen Protocol (SAE SENT)",
+      "test": "Post-Freeze Unseen Protocol (SAE J2716 SENT, 3 us tick)",
       "passed": true,
-      "detail": "PASS: Post-freeze Automotive SENT (SAE J2716) sync=56 ticks + 6 nibbles exact!\n/var/folders/wh/5gm4tvds6zj3s6xg_3h42qdr0000gn/T/wf_sent_post_freeze_tifia5xa/tb.sv:189: $finish called at 42235000 (1ps)"
+      "detail": "PASS: Post-freeze SAE J2716 SENT, tick 2999.880 ns (180 clks): sync=56 ticks + 6 nibbles exact (worst 0.000 ns), 5-tick lows exact"
     }
   ]
 }

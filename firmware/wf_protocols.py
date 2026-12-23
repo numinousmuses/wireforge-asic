@@ -1,18 +1,33 @@
 #!/usr/bin/env python3
-"""WireForge Protocol Firmware Library — 100% Firmware, Zero Hardcoded Protocol FSMs.
+"""WireForge protocol firmware library (no hardcoded protocol FSMs in RTL).
 
-Every protocol in this library compiles cleanly onto the unified WireForge PEC0/PEC1
-architecture and Ownership-Transfer Ring Fabric.
+Every protocol here compiles onto the WireForge PEC0/PEC1 cores and the ownership
+ring fabric. Timing parameters are in core clocks. Defaults are chosen for the
+60 MHz signoff clock (info.yaml clock_hz); use clks_for() to derive them for another
+clock or rate. Each PEC instruction takes exactly one clock, so the rates below are
+exact multiples of the 16.67 ns core period.
 """
 
 from __future__ import annotations
-from typing import Dict, List
+import math
+from typing import Dict, List, Tuple
 import wf_asm as a
+
+# Signoff core clock. All defaults below assume this frequency.
+F_CLK_MHZ = 60.0
+
+
+def clks_for(ns: float, clk_mhz: float = F_CLK_MHZ, exact: bool = False) -> int:
+    """Core clocks for a duration in ns (rounded). exact=True raises if not an integer."""
+    n = ns * clk_mhz / 1000.0
+    if exact and abs(n - round(n)) > 1e-6:
+        raise ValueError(f"{ns} ns is {n:.4f} clocks at {clk_mhz} MHz (not an integer)")
+    return max(1, int(round(n)))
 
 
 # ---------------------------------------------------------------------------
-# 1. Streaming Full-Duplex SPI Controller (ALL 4 Modes 0/1/2/3 @ f_clk / 2!)
-#    Only 2 instructions! Runs at 50 MHz SCLK @ 100 MHz core = 6.25 MB/s!
+# 1. Streaming full-duplex SPI controller, modes 0/1/2/3, SCLK = f_clk / 2.
+#    2 instructions. At 60 MHz: 30 MHz SCLK = 3.75 MB/s each direction.
 # ---------------------------------------------------------------------------
 def spi_stream_controller(
     mode: int = 0,
@@ -65,7 +80,8 @@ def spi_stream_target(mode: int = 0, lane: int = 0, sync_bypass: bool = True) ->
 
 
 # ---------------------------------------------------------------------------
-# 3. 4-Bit Quad-SPI (QSPI) Streaming Controller @ f_clk / 2 = 25.0 MB/s!
+# 3. 4-bit Quad-SPI (QSPI) streaming controller, SCLK = f_clk / 2.
+#    At 60 MHz: 30 MHz SCLK x 4 bits = 15.0 MB/s.
 #    Uses pins {6,5,2,1} as 4-bit IO bus, pin 0 as SCLK (with wide_pin_en=1).
 # ---------------------------------------------------------------------------
 def qspi_stream_controller(
@@ -88,10 +104,11 @@ def qspi_stream_controller(
 
 
 # ---------------------------------------------------------------------------
-# 4. Streaming UART TX & RX (Arbitrary Baud, Continuous Ring Streaming!)
-#    tx_pin=0 (out), rx_pin=1 (in). At 100 MHz, bit_clks=10 -> 10 Mbaud!
+# 4. Streaming UART TX & RX (8N1, continuous ring streaming).
+#    tx_pin=0 (out), rx_pin=1 (in). baud = f_clk / bit_clks.
+#    At 60 MHz: bit_clks=6 -> 10 Mbaud, 520 -> 115200 baud (+0.16 %).
 # ---------------------------------------------------------------------------
-def uart_tx_stream(bit_clks: int = 10, lane: int = 0) -> a.LaneProgram:
+def uart_tx_stream(bit_clks: int = 6, lane: int = 0) -> a.LaneProgram:
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_TX_ONLY, shift_lsb=True)
     p.cfg_init(pc=0, val=0b0001, oe=0b0001)  # pin0 idle HIGH
@@ -113,133 +130,197 @@ def uart_tx_stream(bit_clks: int = 10, lane: int = 0) -> a.LaneProgram:
     return p
 
 
-def uart_rx_stream(bit_clks: int = 10, lane: int = 0, rx_pin: int = 1, sync_bypass: bool = False) -> a.LaneProgram:
+def uart_rx_stream(bit_clks: int = 6, lane: int = 0, rx_pin: int = 1, sync_bypass: bool = False) -> a.LaneProgram:
+    if bit_clks < 3:
+        raise ValueError("uart_rx_stream needs bit_clks >= 3")
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_RX_ONLY, shift_lsb=True, sync_bypass=sync_bypass)
     p.cfg_init(pc=0, val=0, oe=0)
     p.label("wait_start")
     p.wait_pin(rx_pin, 0)                                 # falling start bit
-    # Wait ~1.5 bit times to center of bit 0
-    first_wait = max(1, bit_clks + (bit_clks // 2) - 2)
+    # WAIT fires 0..1 clk after the start edge; SLEEP(first_wait) + SET_X + IN puts the
+    # bit-0 sample first_wait + 2 clks later, i.e. within +-0.5 clk of 1.5 bit times.
+    # The 2-FF sync delays the WAIT and the IN sample equally, so this holds either way.
+    first_wait = max(1, (3 * bit_clks - 5) // 2)
     p.sleep(first_wait)
     p.set_x(7)
     p.label("sample_loop")
+    # IN + JMP_X_ZERO + SLEEP + JMP_X_DEC = bit_clks per data bit. The loop exits right
+    # after the 8th sample so the core re-arms for the next start bit 0.5 bit later,
+    # which keeps up with back-to-back frames (1 stop bit) from a faster sender.
     p.inp(a.IN_PINS, width=1, pin=rx_pin, auto_push=True)
-    if bit_clks > 2:
-        p.sleep(bit_clks - 2)
+    p.jmp(a.JMP_X_ZERO, "stop_bit")
+    if bit_clks > 3:
+        p.sleep(bit_clks - 3)
     p.jmp(a.JMP_X_DEC, "sample_loop")
-    p.wait_pin(rx_pin, 1)                                 # stop bit high
+    p.label("stop_bit")
+    p.wait_pin(rx_pin, 1)                                 # end of bit 7 / stop bit high
     p.jmp(a.JMP_ALWAYS, "wait_start")
     return p
 
 
 # ---------------------------------------------------------------------------
-# 5. I2C Controller with Real Hardware Clock Stretching (Open-Drain SCL/SDA!)
-#    pin0 = SCL (open-drain), pin1 = SDA (open-drain).
+# 5. I2C controller with clock stretching (open-drain SCL/SDA).
+#    pin0 = SCL (open-drain), pin1 = SDA (open-drain). Sends START, one byte,
+#    reads ACK/NACK into the ring, sends STOP.
 # ---------------------------------------------------------------------------
-def i2c_controller_stretch(half_clks: int = 25, lane: int = 0, sync_bypass: bool = False) -> a.LaneProgram:
+# I2C-bus spec (UM10204 table 10) minimum SCL low / high times in ns.
+I2C_T_MIN_NS = {
+    100_000:   {"low": 4700, "high": 4000, "su_dat": 250},   # Standard-mode
+    400_000:   {"low": 1300, "high": 600,  "su_dat": 100},   # Fast-mode
+    1_000_000: {"low": 500,  "high": 260,  "su_dat": 50},    # Fast-mode Plus
+}
+
+
+def i2c_timing_clks(scl_hz: int, clk_mhz: float = F_CLK_MHZ) -> Tuple[int, int]:
+    """(scl_low_clks, scl_high_clks) for an exact SCL rate that meets the spec minimums.
+
+    Puts ~55 % of the period in SCL low (the spec's tLOW minimum is the larger one).
+    """
+    if scl_hz not in I2C_T_MIN_NS:
+        raise ValueError(f"unsupported I2C rate {scl_hz} Hz; pick one of {sorted(I2C_T_MIN_NS)}")
+    period = clk_mhz * 1e6 / scl_hz
+    if abs(period - round(period)) > 1e-6:
+        raise ValueError(f"{scl_hz} Hz is {period:.3f} clocks at {clk_mhz} MHz (not an integer)")
+    period = int(round(period))
+    mins = I2C_T_MIN_NS[scl_hz]
+    low = max(math.ceil(mins["low"] * clk_mhz / 1000.0), math.ceil(0.55 * period))
+    high = period - low
+    if high < math.ceil(mins["high"] * clk_mhz / 1000.0):
+        raise ValueError(f"{scl_hz} Hz cannot meet tLOW/tHIGH minimums at {clk_mhz} MHz")
+    return low, high
+
+
+def i2c_controller_stretch(
+    half_clks: int = 25,
+    lane: int = 0,
+    sync_bypass: bool = False,
+    scl_low_clks: int | None = None,
+    scl_high_clks: int | None = None,
+) -> a.LaneProgram:
+    """I2C controller: START, 1 byte MSB-first, ACK capture, STOP.
+
+    Every SCL pulse (8 data + ACK) is scl_low_clks low and scl_high_clks high unless a
+    target stretches SCL. START hold (tHD;STA) and STOP setup (tSU;STO) equal
+    scl_high_clks. If the two scl_* arguments are omitted, the legacy half_clks
+    form is used: low = half_clks + 3, high = half_clks + 2 (+2 with the 2-FF sync).
+    """
+    lat = 0 if sync_bypass else 2      # WAIT sees SCL rise 2 clks late through the 2-FF sync
+    low = scl_low_clks if scl_low_clks is not None else half_clks + 3
+    high = scl_high_clks if scl_high_clks is not None else half_clks + 2 + lat
+    lo_sleep = low - 3                 # bit loop: SET_OE(low), JMP/SET_X, OUT, SLEEP, SET_OE(rel)
+    hi_sleep = high - 2 - lat          # WAIT(SCL=1), SLEEP, SET_OE(low)
+    if lo_sleep < 1 or hi_sleep < 3:
+        raise ValueError(f"I2C timing too short: low={low} high={high} clks")
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_DUPLEX, shift_lsb=False, sync_bypass=sync_bypass)
     # Open-drain: pin_val always 0, pin_oe=1 pulls low, pin_oe=0 releases high!
     p.cfg_init(pc=0, val=0, oe=0)
     p.ring_op(a.RING_PULL)                                # get byte to send
-    # START condition: SDA low while SCL high, then SCL low
+    # START: SDA low while SCL high; hold tHD;STA = high clks, then SCL low
     p.set_oe(mask=0b0010, oe=0b0010)                      # SDA low
-    p.sleep(half_clks)
+    p.sleep(high - 1)
     p.set_oe(mask=0b0001, oe=0b0001)                      # SCL low
     p.set_x(7)
     p.label("bit_loop")
     p.out(a.OUT_PINS_OD, width=1, pin=1)                  # drive SDA open-drain
-    p.sleep(half_clks)
+    p.sleep(lo_sleep)
     p.set_oe(mask=0b0001, oe=0b0000)                      # release SCL
-    p.wait_pin(0, 1)                                      # CLOCK STRETCHING WAIT!
-    p.sleep(half_clks)
+    p.wait_pin(0, 1)                                      # clock stretching wait
+    p.sleep(hi_sleep)
     p.set_oe(mask=0b0001, oe=0b0001)                      # pull SCL low
     p.jmp(a.JMP_X_DEC, "bit_loop")
-    # 9th clock: release SDA, read ACK/NACK bit into ring!
+    # 9th clock: release SDA, read ACK/NACK bit into ring
     p.set_oe(mask=0b0010, oe=0b0000)                      # release SDA
-    p.sleep(half_clks)
+    p.sleep(lo_sleep)
     p.set_oe(mask=0b0001, oe=0b0000)                      # release SCL
     p.wait_pin(0, 1)                                      # allow target ACK stretch
     p.inp(a.IN_PINS, width=1, pin=1)                      # capture ACK (0=ACK, 1=NACK)
     p.ring_op(a.RING_PUSH)                                # push ACK byte to ring
-    p.sleep(half_clks)
+    p.sleep(hi_sleep - 2)
     p.set_oe(mask=0b0001, oe=0b0001)                      # SCL low
-    # STOP condition: SDA low, release SCL, wait SCL high, release SDA
+    # STOP: SDA low, release SCL, wait SCL high, hold tSU;STO, release SDA
     p.set_oe(mask=0b0010, oe=0b0010)                      # SDA low
-    p.sleep(half_clks)
+    p.sleep(lo_sleep + 1)
     p.set_oe(mask=0b0001, oe=0b0000)                      # release SCL
     p.wait_pin(0, 1)
-    p.sleep(half_clks)
+    p.sleep(hi_sleep)
     p.set_oe(mask=0b0010, oe=0b0000)                      # release SDA (STOP)
     p.halt(release_oe=True)
     return p
 
 
 # ---------------------------------------------------------------------------
-# 6. 10BASE-T Ethernet Manchester Receiver (100% Firmware via REFLEX + CRC-32!)
+# 6. 10BASE-T Ethernet Manchester receiver (edge-timed REFLEX decode + CRC-32).
 #    pin0 = Manchester RX line, pin1 = carrier/valid (or idle).
-#    At 100 MHz, 10 Mbps Manchester has half-bit = 5 clocks!
-#    REFLEX decodes Manchester transitions -> SYNC on SFD 0xD5 -> streams bytes
-#    into ownership ring -> hardware CRC-32 checks residue == 0xDEBB20E3!
+#    half_bit_clks = f_clk * 50 ns: 3 at 60 MHz (10 Mbps), 5 at 100 MHz.
+#
+#    Why edge-timed, not CDR-timed: with a CDR mid-tick (cnt == period/2) the sample
+#    lands 1 + half_bit_clks//2 clocks after each edge, i.e. 2..3 clocks into a 3-clock
+#    half-bit at 60 MHz. That has zero worst-case margin, and real 10BASE-T (+-100 ppm,
+#    a few ns of jitter) loses lock on long frames. Instead REFLEX runs every clock:
+#      state 0/1   capture the current level -> armed(level)
+#      armed(L)    same level: stay; level changed = mid-bit edge: emit bit, exit
+#    After each emitted bit the program spends exactly K-1 clocks of bookkeeping, so the
+#    next capture lands K..K+1 clocks after the mid-bit edge, with K = (3*H-1)//2: after
+#    the optional bit-boundary edge (H clocks) and before the next mid-bit edge (2H).
+#    At H=3 that is 4..5 clocks: >= 1 clock (16.7 ns) of margin on both sides.
+#    The preamble (0x55...) has no bit-boundary edges, so the first lock is unambiguous.
+#    Same scheme as the demo-1 PEC1 decoder in demos/wf_demos_fw.py.
+#    Bytes stream into the ring; CRC-32 residue 0xDEBB20E3 sets crc_ok at carrier drop.
 # ---------------------------------------------------------------------------
-def ethernet_10baset_rx(half_bit_clks: int = 5, lane: int = 1, sync_bypass: bool = False) -> a.LaneProgram:
+def ethernet_10baset_rx(half_bit_clks: int = 3, lane: int = 1, sync_bypass: bool = False) -> a.LaneProgram:
+    h = half_bit_clks
+    if h < 3:
+        raise ValueError("ethernet_10baset_rx needs half_bit_clks >= 3")
+    k = (3 * h - 1) // 2            # clocks from emit to the next capture
+    pad = k - 4                     # extra bookkeeping beyond the 3 mandatory instructions
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_RX_ONLY, shift_lsb=True, sync_bypass=sync_bypass)
-    p.cfg_cdr(period=half_bit_clks, pin=0, edge_en=True)
     p.cfg_crc(poly=0xEDB88320, seed=0xFFFFFFFF, width=a.CRC_32, lsb_first=True, magic=0xDEBB20E3)
     p.cfg_match(val=0xD5, mask=0xFF)
     p.cfg_init(pc=0, val=0, oe=0)
-
-    # Manchester 2-half-bit decoder in Direct Reflex Table:
-    # sym[0] = Manchester level (0 or 1); sym[1] = carrier_valid (1=active, 0=idle/EOP)
-    # rstate 0 = expecting 1st half; rstate 1 = saw 0 first (expecting 1 -> bit=1);
-    # rstate 2 = saw 1 first (expecting 0 -> bit=0)
+    # sym = {carrier, manchester}. 10BASE-T: data 1 = (0,1) rising mid-bit, data 0 = (1,0).
     for st in range(4):
         for sym in range(4):
-            lvl = sym & 1
-            carrier = (sym >> 1) & 1
+            lvl, carrier = sym & 1, (sym >> 1) & 1
             if carrier == 0:
-                # End of carrier -> exit reflex loop!
-                p.set_reflex_entry(st, sym, a.pack_reflex(0, exit_loop=True))
-            elif st == 0 or st == 3:
-                p.set_reflex_entry(st, sym, a.pack_reflex(1 if lvl == 0 else 2))
-            elif st == 1:
-                if lvl == 1:
-                    p.set_reflex_entry(st, sym, a.pack_reflex(0, emit=True, bit=1))
-                else:
-                    p.set_reflex_entry(st, sym, a.pack_reflex(0, err=True, exit_loop=True))
-            elif st == 2:
-                if lvl == 0:
-                    p.set_reflex_entry(st, sym, a.pack_reflex(0, emit=True, bit=0))
-                else:
-                    p.set_reflex_entry(st, sym, a.pack_reflex(0, err=True, exit_loop=True))
+                w = a.pack_reflex(0, exit_loop=True)                     # end of frame
+            elif st in (0, 1):
+                w = a.pack_reflex(2 | lvl)                               # capture -> armed(lvl)
+            elif lvl == (st & 1):
+                w = a.pack_reflex(st)                                    # no transition yet
+            else:
+                w = a.pack_reflex(0, emit=True, bit=lvl, exit_loop=True)  # mid-bit edge
+            p.set_reflex_entry(st, sym, w)
 
+    # Cycle of each instruction relative to the emitting REFLEX cycle t is noted.
     p.label("idle")
+    p.wait_pin(1, 1)                                      # carrier sense
     p.set_rstate(0)
     p.ring_op(a.RING_CLR_ISR)
-    p.wait_pin(1, 1)                                      # wait for carrier valid
-    p.set_cdr(0)
-    p.label("resync")
-    # Phase 1: Lock onto Ethernet SFD 0xD5 via REFLEX!
-    p.reflex_step(pin_base=0, use_cdr=True, auto_push=False, crc=False,
-                  stay_loop=True, exit_on_match=True, clr_on_match=True)
-    # On Manchester phase-error during preamble, slip by ~1 half-bit and re-lock!
-    p.jmp(a.JMP_ERR_FLAG, "resync_slip")
-    # Phase 2: Reset CRC-32 and stream entire frame directly into ownership ring!
-    p.crc_op(a.CRC_RESET)
-    p.reflex_step(pin_base=0, use_cdr=True, auto_push=True, crc=True,
-                  stay_loop=True)
-    # Phase 3: End of carrier -> verify hardware CRC-32 residue!
+    p.label("hunt")                                       # preamble + SFD 0xD5 hunt
+    p.reflex_step(pin_base=0, exit_on_match=True, clr_on_match=True)   # t
+    p.jmp(a.JMP_MATCH_HIT, "found")                       # t+1
+    p.jmp(a.JMP_PIN1_LO, "idle")                          # t+2 carrier lost
+    if pad:
+        p.sleep(pad)
+    p.jmp(a.JMP_ALWAYS, "hunt")                           # t+3+pad -> capture at t+k
+    p.label("found")
+    p.crc_op(a.CRC_RESET)                                 # t+2
+    if pad:
+        p.sleep(pad)
+    p.nop()                                               # t+3+pad
+    p.label("frame")                                      # whole frame -> ring + CRC-32
+    p.reflex_step(pin_base=0, auto_push=True, crc=True)   # t
+    p.jmp(a.JMP_PIN1_LO, "done")                          # t+1 carrier dropped
+    if pad:
+        p.sleep(pad)
+    p.nop()                                               # t+2+pad
+    p.jmp(a.JMP_ALWAYS, "frame")                          # t+3+pad
+    p.label("done")
     p.crc_op(a.CRC_CHECK)
     p.halt()
-    p.label("resync_slip")
-    p.set_rstate(0)
-    p.ring_op(a.RING_CLR_ISR)
-    if half_bit_clks > 3:
-        p.sleep(half_bit_clks - 3)
-    p.jmp(a.JMP_PIN1_HI, "resync")
-    p.jmp(a.JMP_ALWAYS, "idle")
     return p
 
 
@@ -250,7 +331,8 @@ def ethernet_10baset_rx(half_bit_clks: int = 5, lane: int = 1, sync_bypass: bool
 #    Uses REFLEX for NRZI diff decode + SE0/EOP detect, hardware K=6 bit-unstuff,
 #    SYNC 0x80 match, ring streaming, and hardware CRC-16 magic check (0xB001)!
 # ---------------------------------------------------------------------------
-def usb_nrzi_rx(bit_clks: int = 8, full_speed: bool = True, lane: int = 0, sync_bypass: bool = False) -> a.LaneProgram:
+#    bit_clks = f_clk / bit rate: at 60 MHz, 5 -> 12 Mbps FS, 40 -> 1.5 Mbps LS.
+def usb_nrzi_rx(bit_clks: int = 5, full_speed: bool = True, lane: int = 0, sync_bypass: bool = False) -> a.LaneProgram:
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_RX_ONLY, shift_lsb=True, stuff_k=6, stuff_pol_ones=True, sync_bypass=sync_bypass)
     p.cfg_cdr(period=bit_clks, pin=0, edge_en=True)
@@ -299,10 +381,11 @@ def usb_nrzi_rx(bit_clks: int = 8, full_speed: bool = True, lane: int = 0, sync_
 
 
 # ---------------------------------------------------------------------------
-# 8. Stateful Quadrature Direction Decoder @ 100M Pairs/s (1 pair/clock!)
-#    pin0 = A, pin1 = B -> drives pin2 = DIR (via rstate/output or reflex)
+# 8. Stateful quadrature direction decoder, 1 {A,B} pair per clock.
+#    At 60 MHz that is 60 M pairs/s. pin0 = A, pin1 = B. Each legal Gray step
+#    emits one direction bit (1 = forward, 0 = reverse) into the ring.
 # ---------------------------------------------------------------------------
-def quadrature_100m(lane: int = 0, sync_bypass: bool = True) -> a.LaneProgram:
+def quadrature_decoder(lane: int = 0, sync_bypass: bool = True) -> a.LaneProgram:
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_RX_ONLY, sync_bypass=sync_bypass)
     p.cfg_init(pc=0, val=0, oe=0)
@@ -327,14 +410,19 @@ def quadrature_100m(lane: int = 0, sync_bypass: bool = True) -> a.LaneProgram:
     return p
 
 
+# Backwards-compatible name from the 100 MHz era (the decoder is 1 pair/clk at any f_clk).
+quadrature_100m = quadrature_decoder
+
+
 # ---------------------------------------------------------------------------
 # 9. Zero-Copy Hardware Protocol Bridge (UART RX on PEC0 -> SPI TX on PEC1!)
 #    Demonstrates ZERO host CPU intervention: PEC0 receives UART bytes into
 #    Ring A slots, and PEC1 immediately pops those EXACT slots and transmits
 #    them over SPI Mode 0 on uio[4..6]!
 # ---------------------------------------------------------------------------
-def bridge_uart_to_spi(uart_bit_clks: int = 10) -> tuple[a.LaneProgram, a.LaneProgram]:
-    p0 = uart_rx_stream(bit_clks=uart_bit_clks, lane=0, rx_pin=1, sync_bypass=True)
+def bridge_uart_to_spi(uart_bit_clks: int = 6, rx_sync_bypass: bool = True) -> tuple[a.LaneProgram, a.LaneProgram]:
+    """UART RX (PEC0, baud = f_clk / uart_bit_clks) -> ring -> SPI mode 0 TX (PEC1, f_clk / 2)."""
+    p0 = uart_rx_stream(bit_clks=uart_bit_clks, lane=0, rx_pin=1, sync_bypass=rx_sync_bypass)
     p1 = a.LaneProgram(lane=1)
     p1.cfg_mode(slot_mode=a.SLOT_TX_ONLY, shift_lsb=False, sync_bypass=True)
     p1.cfg_pins(side_pin=0, tx_pin=1, rx_pin=2)
@@ -349,8 +437,9 @@ def bridge_uart_to_spi(uart_bit_clks: int = 10) -> tuple[a.LaneProgram, a.LanePr
 # 10. Classical CAN 2.0A Bit-Stuffed + CRC-15 Transmitter (100% ISO 11898!)
 #     Zero-jitter cycle-balanced loop: EVERY data bit, stuffed bit, and all
 #     15 MSB-first CRC-15 bits last EXACTLY bit_clks clocks (min bit_clks=5)!
+#     At 60 MHz: bit_clks=60 -> 1 Mbps, 120 -> 500 kbps.
 # ---------------------------------------------------------------------------
-def can_tx_frame(bit_clks: int = 10, nbytes: int = 4, lane: int = 0) -> a.LaneProgram:
+def can_tx_frame(bit_clks: int = 60, nbytes: int = 4, lane: int = 0) -> a.LaneProgram:
     if bit_clks < 5:
         raise ValueError("can_tx_frame requires bit_clks >= 5")
     p = a.LaneProgram(lane=lane)
@@ -395,9 +484,9 @@ def can_tx_frame(bit_clks: int = 10, nbytes: int = 4, lane: int = 0) -> a.LanePr
 # ---------------------------------------------------------------------------
 # 11. 1-Wire DS18B20 Presence Detect + Byte TX/RX (Open-Drain!)
 # ---------------------------------------------------------------------------
-def onewire_txrx(clk_mhz: int = 100, lane: int = 0, sync_bypass: bool = False) -> a.LaneProgram:
+def onewire_txrx(clk_mhz: int = 60, lane: int = 0, sync_bypass: bool = False) -> a.LaneProgram:
     """1-Wire reset + presence detect + 1-byte LSB-first TX using loop counter Y."""
-    us = clk_mhz
+    us = int(clk_mhz)
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_DUPLEX, shift_lsb=True, sync_bypass=sync_bypass)
     p.cfg_init(pc=0, val=0, oe=0)
@@ -434,57 +523,65 @@ def onewire_txrx(clk_mhz: int = 100, lane: int = 0, sync_bypass: bool = False) -
 
 
 # ---------------------------------------------------------------------------
-# 12. WS2812B Precision 1-Wire RGB LED Streamer (100 MHz -> 10 ns resolution!)
-#     T0H=400ns(40c), T0L=850ns(85c), T1H=800ns(80c), T1L=450ns(45c)
+# 12. WS2812B RGB LED streamer (one 1.25 us bit cell per data bit).
+#     T0H = 400 ns, T1H = 800 ns, bit cell = 1250 ns. At 60 MHz: 24 / 48 / 75 clks.
 # ---------------------------------------------------------------------------
-def ws2812b_stream(lane: int = 0) -> a.LaneProgram:
+def ws2812b_stream(lane: int = 0, clk_mhz: float = F_CLK_MHZ) -> a.LaneProgram:
+    t0h = clks_for(400, clk_mhz)
+    t1h = clks_for(800, clk_mhz)
+    cell = clks_for(1250, clk_mhz)
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_TX_ONLY, shift_lsb=False)
     p.cfg_init(pc=0, val=0, oe=1)
     p.label("next_bit")
-    p.set_pins(mask=1, val=1)              # rising edge starts bit
-    p.sleep(38)                            # 400 ns high
+    p.set_pins(mask=1, val=1)              # rising edge starts bit (SET + SLEEP = T0H)
+    p.sleep(t0h - 1)
     p.out(a.OUT_PINS_VAL, width=1, pin=0, auto_pull=True)  # stay high if 1, drop if 0
-    p.sleep(39)                            # +400 ns (800 ns total if 1)
+    p.sleep(t1h - t0h - 1)                 # OUT + SLEEP = T1H - T0H
     p.set_pins(mask=1, val=0)              # drop low
-    p.sleep(44)                            # 450 ns low tail
+    p.sleep(cell - t1h - 2)                # SET + SLEEP + JMP = cell - T1H
     p.jmp(a.JMP_ALWAYS, "next_bit")
     return p
 
 
 # ---------------------------------------------------------------------------
-# 13. POST-FREEZE UNSEEN PROTOCOL: Automotive SENT (SAE J2716) Pulse-Coded TX!
-#     Encodes 4-bit nibbles as variable-length pulse periods: 5-tick sync low
-#     followed by (7 + nibble) ticks high, with sync calibration pulse = 56 ticks!
-#     Demonstrates programming an unforeseen pulse-duration protocol with ZERO
-#     RTL modifications!
+# 13. POST-FREEZE UNSEEN PROTOCOL: Automotive SENT (SAE J2716) pulse-coded TX.
+#     Sync/calibration pulse = 56 ticks, each nibble = (12 + value) ticks,
+#     every pulse starts with a 5-tick low. Cycle-exact: every falling-edge
+#     interval is exactly ticks * tick_clks core clocks.
+#     At 60 MHz the standard 3 us tick is tick_clks = 180.
 # ---------------------------------------------------------------------------
-def sent_tx_post_freeze(tick_clks: int = 10, lane: int = 0) -> a.LaneProgram:
+def sent_tx_post_freeze(tick_clks: int = 180, lane: int = 0) -> a.LaneProgram:
+    t = tick_clks
+    if t < 8:
+        raise ValueError("sent_tx_post_freeze needs tick_clks >= 8")
     p = a.LaneProgram(lane=lane)
     p.cfg_mode(slot_mode=a.SLOT_TX_ONLY, shift_lsb=False)
     p.cfg_init(pc=0, val=1, oe=1)
-    # Calibration / Sync pulse: 5 ticks LOW + 51 ticks HIGH = 56 ticks total
+    # Sync pulse: SET low + SLEEP(5t-1) = 5 ticks low;
+    # SET high + SLEEP(51t-3) + JMP + OUT = 51 ticks high (the next SET low ends it).
     p.set_pins(mask=1, val=0)
-    p.sleep(5 * tick_clks)
+    p.sleep(5 * t - 1)
     p.set_pins(mask=1, val=1)
-    p.sleep(51 * tick_clks)
-    # Send nibble loop: pull byte -> high nibble in X, low nibble in Y?
-    # Even cleaner: each ring byte holds a 4-bit SENT nibble in [3:0] (or 0..15)
+    p.sleep_long(51 * t - 3)
+    # Each ring byte holds one 4-bit SENT nibble value (0..15).
     p.label("next_nib")
     p.jmp(a.JMP_TX_NOT_AVAIL, "done_frame")
     p.out(a.OUT_X, width=8, auto_pull=True)  # X = nibble value 0..15
     p.set_pins(mask=1, val=0)
-    p.sleep(5 * tick_clks)                   # 5-tick low pulse
+    p.sleep(5 * t - 1)                       # 5 ticks low
     p.set_pins(mask=1, val=1)
-    p.sleep(7 * tick_clks - 5)               # exact 12-tick base including loop overhead!
+    # High = SET + SLEEP(7t-4) + JMP_X_ZERO + JMP + OUT = 7 ticks, plus value * t below.
+    p.sleep(7 * t - 4)
     p.label("nib_ticks")
     p.jmp(a.JMP_X_ZERO, "next_nib")
-    p.sleep(tick_clks - 2)
+    p.sleep(t - 2)
     p.jmp(a.JMP_X_DEC, "nib_ticks")
     p.label("done_frame")
-    # Final trailing low edge to terminate last nibble
+    # Final falling edge terminates the last nibble, then a 5-tick low pulse.
+    p.nop()                                  # stands in for the OUT of a normal nibble
     p.set_pins(mask=1, val=0)
-    p.sleep(5 * tick_clks)
+    p.sleep(5 * t - 1)
     p.set_pins(mask=1, val=1)
     p.halt()
     return p
@@ -498,17 +595,19 @@ def catalog() -> Dict[str, a.LaneProgram]:
         "spi3_ctrl":       spi_stream_controller(3),
         "spi0_target":     spi_stream_target(0),
         "qspi_ctrl":       qspi_stream_controller(),
-        "uart_tx":         uart_tx_stream(10),
-        "uart_rx":         uart_rx_stream(10),
-        "i2c_ctrl":        i2c_controller_stretch(25),
-        "eth_10baset_rx":  ethernet_10baset_rx(5),
-        "usb_fs_rx":       usb_nrzi_rx(8, full_speed=True),
-        "usb_ls_rx":       usb_nrzi_rx(66, full_speed=False),
-        "quadrature_100m": quadrature_100m(),
-        "can_tx":          can_tx_frame(10),
-        "onewire_txrx":    onewire_txrx(100),
+        # Defaults below are the 60 MHz signoff clock values.
+        "uart_tx":         uart_tx_stream(clks_for(100, exact=True)),        # 10 Mbaud
+        "uart_rx":         uart_rx_stream(clks_for(100, exact=True)),        # 10 Mbaud
+        "i2c_ctrl":        i2c_controller_stretch(scl_low_clks=i2c_timing_clks(400_000)[0],
+                                                  scl_high_clks=i2c_timing_clks(400_000)[1]),
+        "eth_10baset_rx":  ethernet_10baset_rx(clks_for(50, exact=True)),    # 10 Mbps
+        "usb_fs_rx":       usb_nrzi_rx(clks_for(1000 / 12, exact=True), full_speed=True),
+        "usb_ls_rx":       usb_nrzi_rx(clks_for(1000 / 1.5, exact=True), full_speed=False),
+        "quadrature":      quadrature_decoder(),
+        "can_tx":          can_tx_frame(clks_for(1000, exact=True)),         # 1 Mbps
+        "onewire_txrx":    onewire_txrx(int(F_CLK_MHZ)),
         "ws2812b":         ws2812b_stream(),
-        "sent_postfreeze": sent_tx_post_freeze(10),
+        "sent_postfreeze": sent_tx_post_freeze(clks_for(3000, exact=True)),  # 3 us tick
     }
 
 
