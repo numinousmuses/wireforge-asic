@@ -3,22 +3,22 @@
     {
       "corner": "slow_1p08V_125C",
       "liberty": "sg13cmos5l_stdcell_slow_1p08V_125C.lib",
-      "stdcell_area_um2": 473341.81,
-      "seq_area_um2": 204528.24,
-      "tt_8x4_preroute_util_pct": 38.63,
-      "flip_flops": 4175,
-      "total_cells": 25694,
-      "abc_comb_delay_ps": 5431.33
+      "stdcell_area_um2": 475397.11,
+      "seq_area_um2": 206046.89,
+      "tt_8x4_preroute_util_pct": 38.8,
+      "flip_flops": 4206,
+      "total_cells": 27678,
+      "abc_comb_delay_ps": 6242.65
     },
     {
       "corner": "typ_1p20V_25C",
       "liberty": "sg13cmos5l_stdcell_typ_1p20V_25C.lib",
-      "stdcell_area_um2": 473341.81,
-      "seq_area_um2": 204528.24,
-      "tt_8x4_preroute_util_pct": 38.63,
-      "flip_flops": 4175,
-      "total_cells": 25693,
-      "abc_comb_delay_ps": 3461.89
+      "stdcell_area_um2": 475473.31,
+      "seq_area_um2": 206046.89,
+      "tt_8x4_preroute_util_pct": 38.81,
+      "flip_flops": 4206,
+      "total_cells": 27680,
+      "abc_comb_delay_ps": 3906.35
     }
   ]
 }

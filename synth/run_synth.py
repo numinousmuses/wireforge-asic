@@ -30,7 +30,7 @@ def find_liberty(lib_name: str) -> Path:
             return c
     raise SystemExit(
         f"Liberty file {lib_name} not found. Looked in:\n  " + "\n  ".join(map(str, candidates)) +
-        "\nSet PDK_ROOT to a directory containing ihp-sg13cmos5l, or copy the .lib into synth/."
+        "\nSet PDK_ROOT to a directory containing ihp-sg13cmos5l (for example `pip install ciel && ciel enable --pdk-family ihp-sg13cmos5l <version>`, then PDK_ROOT=~/.ciel/ciel/ihp-sg13/versions/<version>), or copy the .lib into synth/."
     )
 TT_8X4_CORE_UM2 = 1_225_257.0  # Exact Tiny Tapeout 8x4 IHP SG13CMOS5L tile area (1724.16 x 710.64 um)
 
