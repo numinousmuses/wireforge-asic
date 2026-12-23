@@ -37,7 +37,10 @@
       "max_cap_violations": 0,
       "worst_slew_ns": 1.6794,
       "pdk_slew_limit_ns": 2.5074,
-      "pdk_slew_violations": 0
+      "pdk_slew_violations": 0,
+      "design_slew_constraint_ns": 1.5,
+      "design_slew_constraint_violations": 103,
+      "max_fanout_violations": 1
     },
     "typ_1p20V_25C": {
       "setup_ws_ns": 4.9049,
@@ -60,5 +63,14 @@
       "max_cap_violations": 0,
       "max_slew_violations": 0
     }
-  }
+  },
+  "antenna_violations_after_repair": {
+    "nets": 1,
+    "pins": 1,
+    "note": "net11822, Metal3 cumulative area ratio 218.61 vs 200.00 required (openroad-checkantennas-1)"
+  },
+  "notes": [
+    "pdk_slew_violations counts pins above the liberty max_transition (2.507 ns). The project sets MAX_TRANSITION_CONSTRAINT=1.5 ns in src/config.json; 103 pins exceed that at the slow corner (worst 1.679 ns).",
+    "Slew, fanout and antenna fields were read from CI run 49462267477 (commit 8965c3b), whose src/ is byte-identical to rtl-freeze-v1."
+  ]
 }

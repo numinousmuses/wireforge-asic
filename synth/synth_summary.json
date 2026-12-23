@@ -8,8 +8,7 @@
       "tt_8x4_preroute_util_pct": 38.63,
       "flip_flops": 4175,
       "total_cells": 25694,
-      "abc_comb_delay_ps": 5431.33,
-      "est_preroute_fmax_mhz": 184.12
+      "abc_comb_delay_ps": 5431.33
     },
     {
       "corner": "typ_1p20V_25C",
@@ -19,8 +18,7 @@
       "tt_8x4_preroute_util_pct": 38.63,
       "flip_flops": 4175,
       "total_cells": 25693,
-      "abc_comb_delay_ps": 3461.89,
-      "est_preroute_fmax_mhz": 288.86
+      "abc_comb_delay_ps": 3461.89
     }
   ]
 }

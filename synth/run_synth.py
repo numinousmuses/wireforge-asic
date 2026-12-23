@@ -14,8 +14,24 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CAD_BIN = Path(os.environ.get("OSS_CAD_BIN", "/Users/joshuaokolo/tools/oss-cad-suite/bin"))
-YOSYS = str(CAD_BIN / "yosys") if (CAD_BIN / "yosys").exists() else (shutil.which("yosys") or "yosys")
+_CAD_BIN = Path(os.environ["OSS_CAD_BIN"]) if os.environ.get("OSS_CAD_BIN") else None
+YOSYS = str(_CAD_BIN / "yosys") if _CAD_BIN and (_CAD_BIN / "yosys").exists() else (shutil.which("yosys") or "yosys")
+PDK = os.environ.get("PDK", "ihp-sg13cmos5l")
+
+
+def find_liberty(lib_name: str) -> Path:
+    """Look for a liberty file in synth/ first, then in $PDK_ROOT/$PDK/libs.ref."""
+    candidates = [ROOT / "synth" / lib_name]
+    if os.environ.get("PDK_ROOT"):
+        cell_prefix = PDK.removeprefix("ihp-")
+        candidates.append(Path(os.environ["PDK_ROOT"]) / PDK / "libs.ref" / f"{cell_prefix}_stdcell" / "lib" / lib_name)
+    for c in candidates:
+        if c.exists():
+            return c
+    raise SystemExit(
+        f"Liberty file {lib_name} not found. Looked in:\n  " + "\n  ".join(map(str, candidates)) +
+        "\nSet PDK_ROOT to a directory containing ihp-sg13cmos5l, or copy the .lib into synth/."
+    )
 TT_8X4_CORE_UM2 = 1_225_257.0  # Exact Tiny Tapeout 8x4 IHP SG13CMOS5L tile area (1724.16 x 710.64 um)
 
 RTL_FILES = " ".join(
@@ -31,7 +47,7 @@ RTL_FILES = " ".join(
 
 
 def synth_corner(name: str, lib_name: str, target_ps: int) -> dict:
-    lib = ROOT / "synth" / lib_name
+    lib = find_liberty(lib_name)
     log = ROOT / "synth" / f"{name}_report.log"
     net = ROOT / "synth" / f"wireforge_{name}.v"
     script = f"""
@@ -61,7 +77,6 @@ write_verilog -noattr {net}
     ff_cnt = int(ff_m[-1]) if ff_m else 0
     cells = int(cell_m[-1]) if cell_m else 0
     delay_ps = float(delay_m[-1]) if delay_m else 0.0
-    fmax_mhz = round(1e6 / delay_ps, 2) if delay_ps > 0 else 0.0
 
     return {
         "corner": name,
@@ -71,8 +86,10 @@ write_verilog -noattr {net}
         "tt_8x4_preroute_util_pct": round(100.0 * area / TT_8X4_CORE_UM2, 2),
         "flip_flops": ff_cnt,
         "total_cells": cells,
+        # ABC's longest combinational path with no wires, clock-to-Q, setup or
+        # clock skew. It is a logic-depth indicator, not an fmax. Signoff timing
+        # comes from OpenROAD/OpenSTA in the Tiny Tapeout gds flow.
         "abc_comb_delay_ps": delay_ps,
-        "est_preroute_fmax_mhz": fmax_mhz,
     }
 
 
