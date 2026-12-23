@@ -44,3 +44,39 @@ jobs:
             test/tb.fst
             test/results.xml
             test/output/*
+
+  # Protocol, demo, post-freeze and benchmark suites (all at the 60 MHz signoff clock).
+  python-suites:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repo (full history and tags for the rtl-freeze-v1 check)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install iverilog
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y iverilog
+
+      - name: Setup python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Assembler unit tests and catalog
+        run: |
+          python firmware/test_assembler.py
+          make stats
+
+      - name: RTL verification suite
+        run: make verify
+
+      - name: Autonomous demos
+        run: make demos
+
+      - name: Post-freeze protocols
+        run: make postfreeze
+
+      - name: Streaming benchmarks (live rp2040js PIO baseline)
+        run: make bench

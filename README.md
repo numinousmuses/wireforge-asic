@@ -2,7 +2,9 @@
 
 WireForge is a programmable protocol emulator ASIC built for the [Jane Street Programmable Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) on Tiny Tapeout's 8x4 tile grid in IHP 130 nm CMOS (`SG13CMOS5L`, top module `tt_um_joshua_wireforge`).
 
-The chip is taped out and signed off at 60 MHz (`16.6 ns`) across slow, typical, and fast corners at tag [`rtl-freeze-v1`](https://github.com/numinousmuses/wireforge-asic/releases/tag/rtl-freeze-v1) (commit `03ac08c`, CI run `49068715388`). After freezing the RTL, I wrote three bidirectional turnaround protocols purely in firmware without modifying a single byte in `src/`.
+The design is hardened through the Tiny Tapeout IHP flow and closes timing at 60 MHz (`16.6 ns`) across slow, typical, and fast corners at tag [`rtl-freeze-v1`](https://github.com/numinousmuses/wireforge-asic/releases/tag/rtl-freeze-v1) (commit `03ac08c`, CI run `49068715388`). After freezing the RTL, I wrote three bidirectional turnaround protocols purely in firmware without modifying a single byte in `src/`.
+
+Every simulation result in this README runs the core at the 60 MHz signoff clock, with external peers timed in real nanoseconds from the protocol specs.
 
 ![WireForge IHP SG13CMOS5L 8x4 routed GDS layout](docs/gds_layout.png)
 
@@ -78,7 +80,9 @@ The full Tiny Tapeout IHP `SG13CMOS5L` flow (`gds`, `precheck`, and `gl_test`) p
 | Slow corner setup (`1.08 V, 125 °C`) | +0.710 ns full-chip (62.9 MHz), +0.930 ns reg-to-reg (63.8 MHz), 0 violations |
 | Typical corner setup (`1.20 V, 25 °C`) | +4.905 ns full-chip (85.5 MHz), +7.512 ns reg-to-reg (110.0 MHz), 0 violations |
 | Fast corner hold and setup (`1.32 V, -40 °C`) | +0.098 ns hold (0 violations), +7.675 ns reg-to-reg setup (112.0 MHz) |
-| DRC, LVS, cap, slew, power | 0 routing DRC, 0 Magic DRC, 0 LVS errors, 0 max cap, 0 PDK max slew (1.679 ns worst vs 2.507 ns limit), 0.343 mV worst IR drop, 21.46 mW at 60 MHz (41.4 µW leakage) |
+| DRC, LVS, cap, power | 0 routing DRC, 0 Magic DRC, 0 LVS errors, 0 max cap, 0.343 mV worst IR drop, 21.46 mW at 60 MHz (41.4 µW leakage) |
+| Slew | 0 pins over the PDK liberty limit (2.507 ns). 103 pins exceed the project's own 1.5 ns `MAX_TRANSITION_CONSTRAINT` at the slow corner (worst 1.679 ns) |
+| Antenna and fanout | 1 net still violates antenna rules after repair (`net11822`, Metal3 cumulative ratio 218.6 vs 200), 1 max-fanout violation |
 | Tiny Tapeout precheck | 10/10 passed (KLayout `SG13CMOS5L` DRC, pin labels, zero area, pins, boundary, layers, cell name, analog pin, Verilog syntax) |
 | Gate-level simulation (`gl_test`) | 3/3 `cocotb` tests passed on the routed `SG13CMOS5L` netlist |
 | Verilator `-Wall` | 0 warnings |
@@ -87,23 +91,25 @@ The optional GitHub Pages `viewer` job did not deploy while the repository was p
 
 ## Autonomous ASIC-only demos
 
-All four demos below run strictly on the WireForge RTL through external pins with zero host CPU bytes transferred during live execution (`make demos`, [demos/run_demos.py](demos/run_demos.py), [demos/demo_results.json](demos/demo_results.json)).
+All four demos run on the WireForge RTL through external pins at 60 MHz (`make demos`, [demos/run_demos.py](demos/run_demos.py), [demos/demo_results.json](demos/demo_results.json)). A monitor counts every `ui_in` edge, host ring transfer, and config command during the live window, and each demo requires all of them to be 0. Two negative controls confirm the checks can fail: a frame with one flipped header bit fails the CRC-32 check, and a single host byte strobed mid-run fails the 0-host-bytes check.
 
-### 1. 10BASE-T Ethernet to WS2812B LED strip (protocol translator in a box)
+### 1. 10BASE-T Ethernet to WS2812B LED strip
 
-`PEC1` (17 instructions) receives 10BASE-T Manchester Ethernet frames, strips the 14-byte Ethernet header, validates the IEEE 802.3 CRC-32 (`0xDEBB20E3`), and writes the RGB payload straight into the shared ring. `PEC0` (9 instructions) drains the ring and drives a WS2812B 800 kHz LED strip with exact 400 ns `T0H` and 800 ns `T1H` pulses. Three RGB LEDs decode bit-exact from live Ethernet frames with 0 host bytes in the loop.
+`PEC1` (20 instructions) receives 10 Mb/s Manchester frames (50 ns half-bits, 3 core clocks), strips the 14-byte Ethernet header, validates the IEEE 802.3 CRC-32, and writes the RGB payload into the shared ring. `PEC0` (9 instructions) drains the ring and drives a WS2812B strip. Measured: T0H 400.0 ns, T1H 800.0 ns, T0L 850.0 to 866.6 ns, T1L 450.0 to 466.6 ns, latch low at least 50 µs. These meet the classic WS2812B windows (±150 ns), not the tighter WS2812B-V5 windows.
+
+The receiver passes 24/24 cases across 4 start phases, ±100 ppm, and ±8 ns of jitter per edge, and fails half the cases at ±12 ns. At 3 clocks per half-bit there is about 16.7 ns of sampling margin on each side, which is likely less than a full IEEE 802.3 receiver jitter budget. A real twisted-pair link should use a PHY that recovers the clock.
 
 ### 2. Nintendo GameCube / N64 Joybus to UART bridge
 
-Nintendo N64 and GameCube controllers use a single-wire open-drain 250 kbps asymmetric pulse protocol (1 µs low / 3 µs high for `1`, 3 µs low / 1 µs high for `0`) that no standard microcontroller hardcodes in silicon. `PEC0` (18 instructions) sends the `0x01` poll command over open-drain `uio[0]`, captures the 4-byte controller response `[90 30 40 E0]`, and bridges it across the ring to `PEC1` (10 instructions) transmitting 10 Mbaud UART with 0 host bytes.
+`PEC0` (18 instructions) sends the `0x01` poll over open-drain `uio[0]` (1 µs and 3 µs low phases, 4 µs bits, each within 1 ns), captures the 4-byte response `[90 30 40 E0]`, and bridges it across the ring to `PEC1` (10 instructions), which transmits it as 10 Mbaud 8N1 UART.
 
-### 3. Wire-speed ASIC-to-ASIC protocol fuzzer and fault injector
+### 3. ASIC-to-ASIC Manchester fault injector
 
-`PEC1` (43 instructions) acts as a programmable Manchester transmitter and fault injector wired directly into `PEC0` (12 instructions), which runs a continuous Manchester receiver with CRC-32 and coding-violation detection. Across four live frames, `PEC1` sends a clean frame, a 1-bit CRC fault, a raw Manchester coding glitch, and a clean recovery frame. `PEC0` classifies all four accurately (`0x90 -> 0x10 -> 0x50 -> 0x90`) and recovers cleanly on the fourth frame.
+`PEC1` (38 instructions) transmits 10 Mb/s Manchester frames into `PEC0` (13 instructions), which runs a receiver with CRC-32 and coding-violation detection. Across four frames, `PEC1` sends a clean frame, a frame with exactly one flipped FCS bit, a frame with a Manchester coding violation at bit 96, and a clean recovery frame. `PEC0` reports `0x90 -> 0x10 -> 0x50 -> 0x90`. An independent decoder on the pads checks every edge sits on the 50 ns grid and that the FCS matches a Python CRC-32. This receiver relies on `PEC0` and `PEC1` sharing a clock; demo 1 is the asynchronous receiver.
 
 ### 4. Hitless live role morphing (passive sniffer to active responder)
 
-`PEC0` (12 instructions) starts in high-Z (`oe = 0`) passively sniffing a live UART bus for the trigger byte `0xA5`, while `PEC1` (20 instructions) is pre-loaded as an active responder. The moment `PEC0` captures `[11 22 A5]`, it raises `EVENT[3]`. Hardware `hitless_arm` atomically stops `PEC0` and starts `PEC1` on the exact next clock edge (1-cycle handoff, zero pin contention), and `PEC1` immediately transmits the active reply `[CA FE]`.
+`PEC0` (12 instructions) starts in high-Z, passively sniffing a 10 Mbaud UART bus for the trigger byte `0xA5`, while `PEC1` (20 instructions) is pre-loaded as a responder. When `PEC0` captures `[11 22 A5]` (sent back-to-back), it raises `EVENT[3]`. `hitless_arm` stops `PEC0` and starts `PEC1` on the next clock edge (16.7 ns), and `PEC1` transmits `[CA FE]` 324.5 ns after the `0xA5` stop bit begins. The test checks that the two cores never run at once and that no pin is driven by both the chip and the bus.
 
 ## Post-freeze programmability proof
 
@@ -111,57 +117,56 @@ To verify that the chip supports genuinely new bidirectional protocols after tap
 
 ### 1. Open-drain I2C target responder (29 instructions)
 
-Detects `START`, hardware-matches 7-bit address `0x52`, pulls `SCL` low to actively clock-stretch the host for 32+ clocks, drives `ACK = 0`, receives data byte `0x6D` into the ring, and ACKs it. Against wrong address `0x33`, it leaves `SDA` released (`NACK = 1`) and halts.
+Detects `START`, matches address `0x52` including the R/W bit, stretches `SCL` for 2 µs, ACKs, receives data bytes into the ring, and ACKs each one. It NACKs other addresses and read requests, then keeps listening. Verified at 100 kHz, 400 kHz, and 1 MHz against UM10204 timing (tSU;DAT, tVD;ACK, no SDA change while SCL is high), with the ring holding exactly the written bytes.
 
-### 2. ARM CoreSight SWD bidirectional host (27 instructions)
+### 2. ARM SWD host (28 instructions)
 
-Shifts an 8-bit LSB-first request (`0xA5`) on `SWDIO`, executes `CFG_DYN` mid-transaction to switch the ring from `TX_ONLY` to `RX_ONLY`, releases `SWDIO` for the 1-cycle turnaround (`TRN`), reads back the 3-bit target `ACK = OK (3'b001)` and 32-bit Cortex-M4 `IDCODE (0x2BA01477)` plus parity, and reclaims `SWDIO`.
+Runs SWCLK at 10 MHz with 50 ns high and low phases, shifts the 8-bit request `0xA5`, executes `CFG_DYN` mid-transaction to switch the ring from `TX_ONLY` to `RX_ONLY`, releases `SWDIO` for the turnaround, and reads back `ACK = OK`, the 32-bit `IDCODE` `0x2BA01477`, and the parity bit, then reclaims `SWDIO`. The target model follows the ADIv5 edge convention and checks setup and hold on the request bits. A second run with a corrupted parity bit confirms the error is caught.
 
-### 3. USB 2.0 Low-Speed bidirectional `DATA0` to `ACK` responder (31 instructions)
+### 3. USB 2.0 Low-Speed `DATA0` to `ACK` responder (33 instructions)
 
-Listens in high-Z, decodes NRZI with `K=6` bit-unstuffing and hardware CRC-16 (`0xB001`), waits the USB inter-packet turnaround delay, takes the differential bus, and transmits an exact 19-symbol NRZI `SYNC(0x80) + ACK(0xD2) + SE0 + J` reply when CRC-16 passes. When a single bit in the `DATA0` payload is flipped, `crc_ok` stays low and the chip drives 0 clocks on the bus.
+Listens in high-Z at 1.5 Mb/s, decodes NRZI with `K=6` unstuffing and hardware CRC-16, waits 3 bit times (1.98 to 2.00 µs measured, spec window 2 to 6.5 bit times), takes the bus, and sends `SYNC + ACK(0xD2) + EOP`. Reply bit time is 666.6 ns (0.004% error), SE0 is 1333 ns. Passes with the host at nominal, ±0.05%, and ±1.5%. A `DATA0` with one flipped bit leaves `crc_ok = 0` and the chip drives the bus for 0 clocks.
 
 ## Streaming benchmarks against PIO
 
-[benchmarks/run_benchmarks.py](benchmarks/run_benchmarks.py) streams 4,096 fresh TX bytes and 4,096 fresh RX bytes per run while simultaneously firing over 1,200 independent hardware trigger pulses (`wf_trigger` on `uio[3]` to `uio[4]`), and compares throughput against an instruction-level `rp2040js-1.4.3` PIO state-machine model at 60 MHz (`benchmarks/wireforge_benchmarks.json`).
+[benchmarks/run_benchmarks.py](benchmarks/run_benchmarks.py) streams 4,096 TX bytes and 4,096 RX bytes per run while firing over 1,200 hardware trigger pulses (`wf_trigger`, `uio[3]` to `uio[4]`), and checks every byte on the wire, every byte at the host, and every trigger acknowledgement. The RP2040 PIO baseline is computed live by [benchmarks/pio_matched.cjs](benchmarks/pio_matched.cjs) on the vendored `rp2040js-1.4.3` emulator with the same host schedule (`benchmarks/wireforge_benchmarks.json`).
 
-| Scenario | Core clk | Buffer | Cycles | Per-dir MB/s | vs 60 MHz 16B PIO | Max trig latency | Errors |
+| Scenario | Core clk | Buffer | Cycles | Per-dir MB/s | vs 16 B PIO | Max trig latency | Errors |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | PIO model, continuous host | 60 MHz | 16 B | 65,536 | 3.750 | 1.00x | - | 0 |
 | PIO model, simultaneous 12.8 µs pause | 60 MHz | 16 B | 153,218 | 1.604 | 1.00x | - | 0 |
 | PIO model, staggered 12.8 µs pause | 60 MHz | 16 B | 152,772 | 1.609 | 1.00x | - | 0 |
-| WireForge SPI, continuous host | 60 MHz | 128 B | 65,542 | 3.750 | 1.00x | 33.3 ns (1,237 pulses) | 0 |
-| WireForge SPI, simultaneous 12.8 µs pause | 60 MHz | 128 B | 66,306 | 3.706 | 2.31x | 33.3 ns (1,251 pulses) | 0 |
-| WireForge SPI, staggered 12.8 µs pause | 60 MHz | 128 B | 65,914 | 3.728 | 2.32x | 33.3 ns (1,244 pulses) | 0 |
-| WireForge SPI, extreme 25.6 µs pause | 60 MHz | 128 B | 106,612 | 2.305 | 1.44x | 33.3 ns (2,012 pulses) | 0 |
-| WireForge SPI, continuous host (typ/sim) | 100 MHz | 128 B | 65,542 | 6.249 | 1.67x | 20.0 ns (1,237 pulses) | 0 |
-| WireForge SPI, simultaneous 12.8 µs pause (typ/sim) | 100 MHz | 128 B | 90,228 | 4.540 | 2.83x | 20.0 ns (1,703 pulses) | 0 |
-| WireForge SPI, staggered 12.8 µs pause (typ/sim) | 100 MHz | 128 B | 90,844 | 4.509 | 2.80x | 20.0 ns (1,714 pulses) | 0 |
-| WireForge 4-bit QSPI, continuous (typ/sim) | 100 MHz | 128 B | 16,390 | 24.991 | 6.66x | 20.0 ns (309 pulses) | 0 |
+| WireForge SPI, continuous host | 60 MHz | 128 B | 65,542 | 3.750 | 1.00x | 33.3 ns | 0 |
+| WireForge SPI, simultaneous 12.8 µs pause | 60 MHz | 128 B | 66,306 | 3.706 | 2.31x | 33.3 ns | 0 |
+| WireForge SPI, staggered 12.8 µs pause | 60 MHz | 128 B | 65,914 | 3.728 | 2.32x | 33.3 ns | 0 |
+| WireForge SPI, extreme 25.6 µs pause | 60 MHz | 128 B | 106,612 | 2.305 | - | 33.3 ns | 0 |
+| WireForge 4-bit QSPI, continuous | 60 MHz | 128 B | 16,390 | 14.995 | - | 33.3 ns | 0 |
 
-At the signed-off 60 MHz clock (30 MHz SPI SCLK), both WireForge and PIO hit full wire speed (3.750 MB/s per direction) when the host never pauses. Under 12.8 µs host pauses, the 16-byte PIO FIFO starves and drops to 1.604 MB/s, while WireForge's 128-byte ring rides out the outage at 3.706 to 3.728 MB/s (**2.31x to 2.32x** faster) with 0 errors and deterministic 33.3 ns hardware trigger acks running in parallel.
+At 60 MHz (30 MHz SCLK), both WireForge and PIO run at full wire speed (3.750 MB/s per direction) when the host never pauses. Under 12.8 µs host pauses, the 16-byte PIO FIFO starves and drops to about 1.6 MB/s, while the 128-byte ring holds 3.706 to 3.728 MB/s.
 
-An equal-depth 128-byte PIO parity model reaches 3.731 MB/s under the same staggered 12.8 µs pause, confirming the jitter advantage comes directly from on-chip buffer depth rather than an artificial clock advantage. On a real RP2040 MCU, system DMA feeds the 16-byte PIO FIFO; on a standalone Tiny Tapeout ASIC with no DMA controller, on-chip ring capacity sets real jitter resilience. The 100 MHz rows are included as typical-corner and simulation reference points (post-RCX typical reg-to-reg reaches 110 MHz, though Tiny Tapeout's external pad ceiling is around 60 to 66 MHz).
+The advantage comes from buffer depth, not the core. A hypothetical 128-byte-per-direction PIO model on the same schedule reaches 3.750 MB/s (simultaneous) and 3.731 MB/s (staggered), matching or beating WireForge. On a real RP2040, system DMA feeds the 16-byte PIO FIFO; a standalone Tiny Tapeout chip has no DMA controller, so on-chip buffer depth sets how long a host stall it can ride out.
+
+The script also runs the same workloads at 100 MHz for reference (6.25 MB/s SPI, 25.0 MB/s QSPI). 100 MHz is above the slow-corner reg-to-reg limit (63.8 MHz) and the Tiny Tapeout pad ceiling, so those rows are simulation-only and get no PIO ratio.
 
 ## Verification and formal proofs
 
-The RTL verification suite (`make verify`, 15/15 passing in [test/verification_results.json](test/verification_results.json)) and the Tiny Tapeout pin-only `cocotb` suite (`make cocotb`, 3/3 passing on both RTL and the routed gate-level netlist) test protocols against independent peers.
+The RTL verification suite (`make verify`, 15/15 passing in [test/verification_results.json](test/verification_results.json)) and the Tiny Tapeout pin-only `cocotb` suite (`cd test && make`, 4/4 passing; the CI gate-level run covers the same file) test protocols against independent peers timed in real nanoseconds at the 60 MHz signoff clock. Every simulation has a watchdog, and every check fails if it observed nothing.
 
-| Protocol or subsystem | Instrs (/48) | Reflex (/16) | Verified scope |
+| Protocol or subsystem | Instrs (/48) | Reflex (/16) | Verified scope at 60 MHz |
 | --- | ---: | ---: | --- |
-| USB Full-Speed packet RX (digital layer) | 11 | 16 | 33/33 unlocked 12.000 Mbps peer cases at 60 MHz across +-2500 ppm drift with 2-FF syncs enabled (`K=6` unstuffing and CRC-16 `0xB001`) |
-| 10BASE-T Manchester RX (digital layer) | 14 | 16 | SFD `0xD5`, payload, IEEE 802.3 CRC-32 (`0xDEBB20E3`), and 1-bit fault rejection running concurrently with USB FS |
-| ISO 11898 CAN 2.0A TX | 21 | 0 | Bit-exact `K=5` opposite-polarity bit-stuffing (max run 5) and 15-bit MSB-first CRC-15 across 3 adversarial payloads |
-| SPI Modes 0-3 and `dup_delay` | 2 | 0 | Full-duplex `f_clk / 2` across all 4 modes; `cfg_dup_delay=1` passes 16/16 at 30 MHz SCLK with 20 ns external RT (negative control fails 16/16 with `dup_delay=0`) |
-| 4-bit Quad-SPI controller | 3 | 0 | 4-bit `f_clk / 2` TX stream (15.0 MB/s at 60 MHz, 25.0 MB/s at 100 MHz sim-only), 32 B and 4,096 B |
-| Concurrent UART TX + RX | 10 / 8 | 0 | Simultaneous `PEC0` TX to `PEC1` RX at 10 Mbaud |
-| I2C open-drain controller | 27 | 0 | Open-drain START, 120-clock target clock stretching, ACK sample, STOP |
-| Zero-copy UART to SPI bridge | 8 + 2 | 0 | `PEC0` UART RX through Ring A to `PEC1` SPI TX with 0 host bytes |
-| Stateful quadrature decoder | 1 | 16 | 1 pair per clock synchronous, filters idle and illegal double-edges |
-| RP2350 `slow_host_mode` and telemetry | - | - | Multi-cycle async strobes and sticky `tx_underrun`, `rx_overrun`, and `err_clear` verified on RTL and gate-level netlist |
-| 12-mode constrained-random ring stress | - | - | 2,212 bytes bit-exact across all 12 ring and slot modes (11 skid collisions absorbed) |
-| Trigger and hard-stop safety | - | - | `ui_in[7]` forces `uio_oe = 0` in 0 clocks; `wf_trigger` sync and dual-edge modes |
-| SAE J2716 SENT TX | 17 | 0 | 56-tick sync pulse and 6 variable-width data nibbles |
+| SPI modes 0-3 and `dup_delay` | 2 | 0 | 30 MHz SCLK (`f_clk / 2`), no bubbles, all 4 modes; `cfg_dup_delay=1` passes 16/16 with 20 ns external round trip, `dup_delay=0` fails 16/16 |
+| 4-bit Quad-SPI controller | 3 | 0 | 30 MHz SCLK, 15.0 MB/s measured |
+| UART TX + RX | 10 / 9 | 0 | 10 Mbaud; TX edges on the 100 ns grid, RX from an asynchronous sender at nominal and ±2% (tolerance measured at 96 to 104 ns bit times) |
+| I2C open-drain controller | 27 | 0 | 400 kHz and 1 MHz against UM10204 minimums, target clock stretching, ACK and NACK |
+| USB Full-Speed packet RX (digital layer) | 10 | 16 | 12 Mb/s, 33/33 cases across ±2500 ppm and 11 start phases with 2-FF syncs on, `K=6` unstuffing and CRC-16 |
+| 10BASE-T Manchester RX (digital layer) | 15 | 16 | 10 Mb/s concurrent with USB FS; 512 B frames at ±100 ppm with ±8 ns jitter; 1-bit FCS fault rejected |
+| ISO 11898 CAN 2.0A TX | 21 | 0 | 1 Mb/s, `K=5` stuffing (max run 5), CRC-15, every edge on the bit grid, 3 adversarial payloads |
+| Zero-copy UART to SPI bridge | 9 + 2 | 0 | 10 Mbaud UART in, 30 MHz SPI out, 0 host bytes |
+| Stateful quadrature decoder | 1 | 16 | 1 pair per clock (60 M pairs/s), idle and illegal steps filtered |
+| Trigger and hard-stop | - | - | Latency at 16 arrival phases: sync ≤ 1 clock, dual-edge ≤ 1.5 clocks, 2-FF ≤ 2 clocks; `ui_in[7]` forces `uio_oe = 0` in 0 clocks |
+| RP2350 `slow_host_mode` and telemetry | - | - | Asynchronous 150 ns host strobes; sticky `tx_underrun`, `rx_overrun`, `err_clear`; `host/rp2350_driver.py` run unmodified in cocotb against the RTL |
+| 12-mode constrained-random ring stress | - | - | Bit-exact across all 12 ring and slot modes, every mode required to move data and hit the skid buffer |
+| SAE J2716 SENT TX | 22 | 0 | 3 µs tick; sync exactly 56 ticks, each nibble exactly 12+n ticks, low pulses exactly 5 ticks |
 
 Formal verification (`make formal`, SymbiYosys + Bitwuzla, [formal/formal_results.json](formal/formal_results.json)) runs three checks.
 
@@ -169,11 +174,19 @@ Formal verification (`make formal`, SymbiYosys + Bitwuzla, [formal/formal_result
 2. Unbounded k-induction on `tt_um_joshua_wireforge` against unconstrained symbolic (`anyseq`) submodules proves that `!rst_n`, `!ena`, `ui_in[7]`, or `stop_sync[1]` forces `uio_oe`, `uio_out`, and `uo_out` to zero, and that active trigger mode never drives `uio[3]`.
 3. A negative mutation control removes the hard-stop tri-state guard and confirms the solver immediately finds a counterexample.
 
+The ring proof assumes the host never issues a `CMD_PUSH` and a host TX nibble on the same clock. See the erratum below.
+
+## Known errata (`rtl-freeze-v1`)
+
+- **Host byte lost when a `CMD_PUSH` lands on a half-written host byte.** If the host has sent the first nibble of a TX byte, issues a `CMD_PUSH` (op 5), and sends the second nibble on the clock right after the commit, the ring stores only the `CMD_PUSH` byte. The host byte is dropped while `host_tx_ready` stays high. Host rule: never issue `CMD_PUSH` with a half byte pending, and wait at least 2 clocks after a commit before streaming. `host/rp2350_driver.py` already follows this rule.
+- **`slow_host_mode` strobes are single-cycle edges.** If `host_tx_ready` is low on the exact clock where a TX strobe edge arrives, that nibble is dropped. A host should poll `uo_out[4]` before each nibble, as `host/rp2350_driver.py` does, and avoid sending while the ring is nearly full.
+- **10BASE-T receive margin.** At 60 MHz each 50 ns half-bit is 3 clocks, leaving about 16.7 ns of sampling margin per side. The receiver tolerates ±8 ns of edge jitter in simulation, not ±12 ns.
+
 ## How WireForge compares to other approaches
 
 | Architecture | Post-silicon flexibility | Wire-speed framing (NRZI, Manchester, stuffing, CRC) | On-chip buffering and bridging | Area and reconfiguration in 1.2 mm² 130 nm |
 | --- | --- | --- | --- | --- |
-| WireForge (`rtl-freeze-v1`) | High (0 hardcoded protocol FSMs; 3 bidirectional protocols added after freeze) | Single-cycle `REFLEX` table, generic 5-32b CRC, `K`-bit stuffer, edge-lock CDR | Shared 128 B 4-bank FWFT ring, zero-copy `PEC0 <-> PEC1` bridging | 50.2% util, 62.9 MHz slow / 110 MHz typ, ~1-5 µs nibble reload |
+| WireForge (`rtl-freeze-v1`) | High (0 hardcoded protocol FSMs; 3 bidirectional protocols added after freeze) | Single-cycle `REFLEX` table, generic 5-32b CRC, `K`-bit stuffer, edge-lock CDR | Shared 128 B 4-bank FWFT ring, zero-copy `PEC0 <-> PEC1` bridging | 50.2% util, 60 MHz signoff (62.9 MHz slow-corner limit), ~1-5 µs nibble reload |
 | RP2040 / RP2350 PIO | High (32 instructions shared across 4 SMs) | No reflex LUT, CRC, or bit-stuffer; USB CRC/unstuffing and Ethernet CRC spill to CPU or exceed 32 instrs | Isolated 16 B FIFO per SM (relies on external 32-bit MCU DMA) | Fast over MCU bus, depends on MCU + DMA ecosystem |
 | Hardcoded multi-protocol ASIC | Low (fixed to protocols chosen before tape-out) | Optimal only for baked-in protocols | Fixed per-block FIFOs | Smallest for fixed set, cannot run Joybus, SWD, SENT, or custom fuzzers |
 | Soft-core CPU (RV32I) + GPIO | Full software flexibility | 8-20 cycles/bit bit-banging caps out around 3-5 MHz with branch jitter | Small FF RAM (~256-512 B) without external SPI RAM | High area per lane, non-deterministic edge timing |
@@ -187,7 +200,7 @@ Every Tiny Tapeout and PIO-class protocol emulator works inside three physical a
 
 Upper-layer stacks like full USB enumeration or TCP/IP belong on a host MCU (such as the Tiny Tapeout RP2350 board), not inside a 1.2 mm² 130 nm ASIC with no flash or SRAM. RP2040 PIO (`Pico-PIO-USB`), commercial USB SIEs, Ethernet MACs, and FPGA SmartNICs all make the same split.
 
-Compared to PIO's 32 instructions shared across 4 state machines, WireForge provides **48 dedicated instructions per core (96 total)** with inline `REFLEX`, `DUPLEX`, CRC, and bit-stuffing. Complex bidirectional wire layers like I2C target with clock stretching (29 instructions), ARM SWD host (27 instructions), and USB LS `DATA0` to `ACK` responder (31 instructions) fit with room to spare. Multi-phase protocols can also use 1-clock hitless role morphing between `PEC0` and `PEC1`, or reload an idle core in a few microseconds.
+Compared to PIO's 32 instructions shared across 4 state machines, WireForge provides **48 dedicated instructions per core (96 total)** with inline `REFLEX`, `DUPLEX`, CRC, and bit-stuffing. Complex bidirectional wire layers like I2C target with clock stretching (29 instructions), ARM SWD host (28 instructions), and USB LS `DATA0` to `ACK` responder (33 instructions) fit with room to spare. Multi-phase protocols can also use 1-clock hitless role morphing between `PEC0` and `PEC1`, or reload an idle core in a few microseconds.
 
 ### 2. Digital 1.2 V CMOS pins (no on-chip analog PHY)
 
@@ -199,7 +212,7 @@ For board and pad delay on high-speed synchronous buses, `cfg_dup_delay` lets 30
 
 Tiny Tapeout allocates 8 dedicated input pins and 8 dedicated output pins per project, which limits host streaming bandwidth compared to an internal 32-bit SoC bus.
 
-Zero-copy core-to-core bridging avoids the host port entirely for protocol translation, the 128-byte ring absorbs microsecond-scale host stalls, and `slow_host_mode` lets a standard RP2350 demo board configure and stream into the chip at 60 MHz.
+Zero-copy core-to-core bridging avoids the host port entirely for protocol translation, the 128-byte ring absorbs microsecond-scale host stalls, and `slow_host_mode` lets a standard RP2350 demo board configure and stream into the chip while the core runs at 60 MHz.
 
 ## Tooling and AI disclosure
 
@@ -213,9 +226,11 @@ make cocotb      # Run Tiny Tapeout pin-only cocotb suite (RTL and CI gate-level
 make verify      # Run all 15 protocol, CDC, RP2350, telemetry, and ring tests
 make demos       # Run all 4 autonomous ASIC-only demos (0 host CPU bytes)
 make postfreeze  # Assert git diff rtl-freeze-v1 -- src/ is empty and run 3 post-freeze protocols
-make bench       # Run 4,096-byte streaming benchmarks
+make bench       # Run 4,096-byte streaming benchmarks (live RP2040 PIO baseline needs node)
 make formal      # Run SymbiYosys 12-mode unbounded k-induction proofs and mutation control
-make synth       # Synthesize locally to IHP SG13CMOS5L slow and typical Liberty
+make synth       # Synthesize locally to IHP SG13CMOS5L slow and typical Liberty (needs PDK_ROOT)
 ```
+
+Tools come from `PATH`, or from `OSS_CAD_BIN` if set. The cocotb makefiles cannot handle a checkout path that contains spaces.
 
 For full microarchitecture diagrams and the 20-bit ISA reference, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
