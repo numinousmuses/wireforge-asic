@@ -10,49 +10,13 @@ Every simulation result in this README runs the core at the 60 MHz signoff clock
 
 ## The hardware problem
 
-Say you want one small chip with 8 bidirectional pins that can speak SPI, UART, I2C, CAN, 10BASE-T Ethernet, USB, Nintendo Joybus, and protocols nobody has written yet. And say you have to commit to the silicon before you know what that last group will be.
+Suppose you want a single 1.2 mm² ASIC with 8 bidirectional pins to speak SPI, UART, I2C, CAN, 10BASE-T Ethernet, USB, Nintendo Joybus, and protocols you have not invented yet.
 
-There are three usual ways to build this, and each one breaks somewhere.
+A small RISC-V core bit-banging GPIO pins cannot keep up. At 60 MHz, a software loop takes 12 to 20 cycles per bit, which tops out around 3 to 5 Mb/s and introduces branch jitter. Hardcoding separate SPI, UART, I2C, and USB controllers works for those four protocols, then leaves you stuck after fabrication when a new protocol shows up.
 
-### Option 1: a small CPU bit-banging the pins
+A programmable state machine like the RP2040 PIO solves deterministic pin timing, but it runs into two walls on wire-speed framing protocols. First, it has no hardware support for stateful line codes like NRZI or Manchester, bit-stuffing, or CRC, so those steps either spill onto a host CPU or run out of instruction memory. Second, each state machine only gets a 16-byte FIFO. On the RP2040, DMA keeps it fed; a standalone chip has no DMA, and with 12.8 µs host pauses a 16-byte FIFO drops to 1.6 MB/s.
 
-The flexible answer is a small RISC-V core toggling GPIO pins in software. Any protocol is just a new program. The problem is speed and timing. Sending one bit takes a load, a shift, a pin write, a counter update and a branch, so a tight loop costs roughly 12 to 20 cycles per bit. At 60 MHz that tops out around 3 to 5 Mb/s. On top of that, branches and interrupts make the time between edges vary, and many protocols care about edge timing more than raw speed. A USB Full-Speed receiver has to land in the right part of an 83 ns bit every time, not on average.
-
-### Option 2: one fixed controller per protocol
-
-The fast answer is to put a hardwired SPI block, a UART, an I2C controller and a USB PHY interface on the die. Each one runs at full speed with exact timing. But the chip only ever speaks the protocols you chose before tapeout. When a board needs SENT, SWD or some vendor's custom bus, the silicon can't help, and every block you add costs area whether a given board uses it or not.
-
-### Option 3: a programmable pin state machine like the RP2040 PIO
-
-The RP2040's PIO sits between those two. Small state machines run one instruction per clock, so pin timing is exact and repeatable, and you can still load new programs after fabrication. For clocked protocols like SPI or simple UART, this works well.
-
-It runs into two walls on protocols that frame data on the wire:
-
-1. **No line-coding or framing hardware.** USB uses NRZI encoding with bit stuffing and a CRC. Ethernet uses Manchester encoding and a CRC-32. CAN stuffs bits and checks a CRC-15. PIO has no dedicated hardware for any of these, so the work either moves back onto the host CPU or eats PIO's 32-instruction program memory, which a full USB or CAN framer doesn't fit in.
-2. **Small FIFOs.** Each state machine gets a 16-byte FIFO between it and the rest of the chip. If the host pauses for a few microseconds, the FIFO runs dry and the wire stalls. In this repo's benchmark, a PIO model streams 3.75 MB/s when the host never pauses, but drops to about 1.6 MB/s when the host pauses for 12.8 µs at a time.
-
-## What WireForge does differently
-
-WireForge keeps the PIO idea of deterministic, single-cycle pin programs, and adds hardware for exactly the two places PIO runs out.
-
-1. **Two programmable timing cores.** Each core runs one 20-bit instruction per clock from a 48-entry program memory. A `DUPLEX` instruction drives one pin and samples another in the same cycle, and a reflex table lets a core react to a pin change without spending a branch.
-2. **Line-coding and framing hardware shared by both cores.** A CRC engine, a bit stuffer and clock-data recovery run in hardware, so a USB or Ethernet framer is a few dozen instructions instead of a program that doesn't fit. The USB Low-Speed responder is 33 instructions, and the 10BASE-T receiver in the protocol suite is 15.
-3. **A 128-byte shared ring buffer.** In place of a small FIFO per core, both cores and the host share a 128-byte buffer split into 4 banks, so a reader and a writer don't block each other. Under the same 12.8 µs host pauses, it holds 3.71 to 3.73 MB/s. One core can receive on one protocol while the other sends the same bytes out on another, with no host involved. Bridging Ethernet to an LED strip or Joybus to UART works this way.
-
-## What it measures at the 60 MHz signoff clock
-
-| Protocol | Verified rate |
-|---|---|
-| SPI | 30 MHz clock, modes 0 to 3 |
-| Quad SPI | 15 MB/s |
-| UART | 10 Mbaud, sender clock off by up to ±2% |
-| I2C | 400 kHz and 1 MHz, with clock stretching |
-| USB Full-Speed | 12 Mb/s |
-| 10BASE-T Ethernet | 10 Mb/s |
-| CAN 2.0A | 1 Mb/s |
-| SENT, SWD, USB Low-Speed, I2C target | Written after the RTL was frozen, running on the frozen design |
-
-The last row is the strongest part of the argument. Those four protocols were written after the RTL was frozen, and they run on the unchanged design.
+WireForge is designed around those exact bottlenecks. It pairs two programmable single-cycle timing cores with generic line-coding and framing hardware, connected through a shared 128-byte banked ring buffer that holds 3.7 MB/s under the same pauses. After freezing the RTL, I added an I2C target, an SWD host, and a USB Low-Speed responder in firmware alone, with 0 bytes changed in `src/`.
 
 ## How the chip works
 
